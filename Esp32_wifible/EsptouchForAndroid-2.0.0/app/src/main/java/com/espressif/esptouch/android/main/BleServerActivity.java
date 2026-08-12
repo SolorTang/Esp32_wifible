@@ -85,6 +85,12 @@ public class BleServerActivity extends AppCompatActivity {
     private BluetoothGattCharacteristic mCmdChar;
     private BluetoothGattCharacteristic mStatChar;
     private boolean mBleReady;
+    private boolean mConnecting;
+
+    /* 配网串行写入: Android BLE 同一连接同一时刻仅允许一个未完成的写操作 */
+    private int mProvisionStep;
+    private String mSsid;
+    private String mPass;
 
     /* ---- TCP 服务端 ---- */
     private ServerSocket mServerSocket;
@@ -251,6 +257,13 @@ public class BleServerActivity extends AppCompatActivity {
             if ((name != null && name.contains(DEVICE_NAME_PREFIX))) {
                 mScanner.stopScan(mScanCallback);
                 mScanBtn.setEnabled(true);
+                /* 去重: 广播可能重复上报, 避免对同一设备重复 connectGatt
+                 * 重复连接会导致旧连接失效, 写入时报 No connection */
+                if (mConnecting || mBleReady) {
+                    appendLog("忽略重复的扫描结果: " + name);
+                    return;
+                }
+                mConnecting = true;
                 appendLog("发现设备: " + name + " (" + device.getAddress() + ")");
                 connectToDevice(device);
             }
@@ -278,6 +291,8 @@ public class BleServerActivity extends AppCompatActivity {
                 gatt.discoverServices();
             } else if (newState == BluetoothGatt.STATE_DISCONNECTED) {
                 mBleReady = false;
+                mConnecting = false;
+                mProvisionStep = 0;
                 appendLog("BLE 已断开");
             }
         }
@@ -310,6 +325,7 @@ public class BleServerActivity extends AppCompatActivity {
                 gatt.readCharacteristic(mStatChar);
             }
             mBleReady = true;
+            mConnecting = false;
             appendLog("配网服务就绪, 请输入 WiFi 信息后点击配网");
         }
 
@@ -339,14 +355,24 @@ public class BleServerActivity extends AppCompatActivity {
         @Override
         public void onCharacteristicWrite(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, int status) {
             appendLog("已写入: " + characteristic.getUuid().toString().substring(4, 8) + "  status=" + status);
+            if (mProvisionStep > 0) {
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    mProvisionStep++;
+                    writeProvisionStep();
+                } else {
+                    appendLog("写入失败 status=" + status + ", 请重试");
+                    mProvisionBtn.setEnabled(true);
+                    mProvisionStep = 0;
+                }
+            }
         }
     };
 
     @SuppressLint("MissingPermission")
     private void provisionViaBle() {
-        String ssid = mSsidEt.getText().toString().trim();
-        String pass = mPassEt.getText().toString().trim();
-        if (TextUtils.isEmpty(ssid)) {
+        mSsid = mSsidEt.getText().toString().trim();
+        mPass = mPassEt.getText().toString().trim();
+        if (TextUtils.isEmpty(mSsid)) {
             Toast.makeText(this, "请输入 WiFi 名称", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -355,19 +381,44 @@ public class BleServerActivity extends AppCompatActivity {
             return;
         }
         mProvisionBtn.setEnabled(false);
-        appendLog("发送配网信息: SSID=" + ssid + " PASS=" + pass);
+        appendLog("发送配网信息: SSID=" + mSsid + " PASS=" + mPass);
 
-        mSsidChar.setValue(ssid);
-        mSsidChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
-        mGatt.writeCharacteristic(mSsidChar);
+        /* Android BLE 同一连接同一时刻仅支持一个未完成的写操作,
+           必须等待 onCharacteristicWrite 回调后再写下一个特征 */
+        mProvisionStep = 1;
+        writeProvisionStep();
+    }
 
-        mPassChar.setValue(pass);
-        mPassChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
-        mGatt.writeCharacteristic(mPassChar);
-
-        mCmdChar.setValue("CONNECT");
-        mCmdChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
-        mGatt.writeCharacteristic(mCmdChar);
+    @SuppressLint("MissingPermission")
+    private void writeProvisionStep() {
+        BluetoothGattCharacteristic chr;
+        String value;
+        switch (mProvisionStep) {
+            case 1:
+                chr = mSsidChar;
+                value = mSsid;
+                break;
+            case 2:
+                chr = mPassChar;
+                value = mPass;
+                break;
+            case 3:
+                chr = mCmdChar;
+                value = "CONNECT";
+                break;
+            default:
+                mProvisionStep = 0;
+                return;
+        }
+        if (chr == null) {
+            appendLog("写入失败: 特征不可用 step=" + mProvisionStep);
+            mProvisionBtn.setEnabled(true);
+            mProvisionStep = 0;
+            return;
+        }
+        chr.setValue(value);
+        chr.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        mGatt.writeCharacteristic(chr);
     }
 
     @SuppressLint("MissingPermission")

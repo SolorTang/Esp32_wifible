@@ -243,14 +243,23 @@ static int resolve_app_server(char *ip_out, size_t ip_len, uint16_t *port_out, u
     int rc = -1;
     for (mdns_result_t *r = result; r != NULL; r = r->next)
     {
-        if (r->addr != NULL)
+        /* 只取 IPv4 地址: addr 链表中可能同时包含 IPv6(fe80::...),
+         * 若不判断 type 直接把 u_addr.ip4 当 IPv4 会解析出异常 IP */
+        for (mdns_ip_addr_t *a = r->addr; a != NULL; a = a->next)
         {
-            esp_ip4_addr_t *ip4 = &r->addr->addr.u_addr.ip4;
-            inet_ntop(AF_INET, ip4, ip_out, ip_len);
-            *port_out = r->port;
-            ESP_LOGI(TAG, "mDNS resolved service '%s' -> %s:%u",
-                     r->instance_name ? r->instance_name : "?", ip_out, *port_out);
-            rc = 0;
+            if (a->addr.type == ESP_IPADDR_TYPE_V4)
+            {
+                esp_ip4_addr_t *ip4 = &a->addr.u_addr.ip4;
+                inet_ntop(AF_INET, ip4, ip_out, ip_len);
+                *port_out = r->port;
+                ESP_LOGI(TAG, "mDNS resolved service '%s' -> %s:%u",
+                         r->instance_name ? r->instance_name : "?", ip_out, *port_out);
+                rc = 0;
+                break;
+            }
+        }
+        if (rc == 0)
+        {
             break;
         }
     }
