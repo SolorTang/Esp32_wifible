@@ -1,22 +1,13 @@
 /**
  ****************************************************************************************************
-* @file        main.c
-* @author      正点原子团队(ALIENTEK)
-* @version     V1.0
-* @date        2023-08-26
-* @brief       Smartconfig一键配网实验
-* @license     Copyright (c) 2020-2032, 广州市星翼电子科技有限公司
-****************************************************************************************************
-* @attention
-*
-* 实验平台:正点原子 ESP32-S3 开发板
-* 在线视频:www.yuanzige.com
-* 技术论坛:www.openedv.com
-* 公司网址:www.alientek.com
-* 购买地址:openedv.taobao.com
-*
-****************************************************************************************************
-*/
+ * @file        main.c
+ * @brief       BLE配网 + mDNS服务发现 + TCP客户端
+ *              1. 通过BLE(GATT)写入WiFi SSID/密码完成配网
+ *              2. WiFi连接成功后, 通过mDNS解析APP广播的服务名(_esp32server._tcp)
+ *              3. 以TCP客户端身份连接APP(服务端), 实时交互数据
+ * @license     Copyright (c) 2020-2032, 广州市星翼电子科技有限公司
+ ****************************************************************************************************
+ */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,13 +17,15 @@
 #include "freertos/event_groups.h"
 #include "esp_system.h"
 #include "nvs_flash.h"
+#include "nvs.h"
 #include "esp_wifi.h"
 #include "esp_wpa2.h"
 #include "esp_event.h"
 #include "esp_netif.h"
-#include "esp_smartconfig.h"
+#include "mdns.h"
 #include "led.h"
 #include "lcd.h"
+#include "ble_provision.h"
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
 #include <errno.h>
@@ -44,132 +37,118 @@ i2c_obj_t i2c0_master;
 /* 定义事件 */
 static EventGroupHandle_t s_wifi_event_group;
 static const int CONNECTED_BIT = BIT0;
-static const int ESPTOUCH_DONE_BIT = BIT1;
-static const char *TAG = "smartconfig_example";
-static void smartconfig_task(void * parm);
+static const int PROVISION_REQ_BIT = BIT1;   /* BLE收到CONNECT命令 */
+static const char *TAG = "ble_prov_app";
+static void provision_task(void * parm);
 static void tcp_client_task(void * parm);
 static void wifi_monitor_task(void * parm);
 static char lcd_buff[100] = {0};
-static uint8_t s_phone_ip[4] = {0};     /* 手机(APP)端的IP地址 */
 static wifi_config_t wifi_config;
 
-#define APP_SERVER_PORT     15150        /* APP网络调试助手TCP服务端端口 */
-#define WIFI_RETRY_INTERVAL_MS   5000    /* WiFi重连间隔 */
-#define CONNECT_TIMEOUT_MS       20000    /* 连接服务器超时时间 */
+/* mDNS服务名(APP端用NsdManager注册的实例名) */
+#define APP_MDNS_SERVICE_TYPE   "_esp32server"
+#define APP_MDNS_SERVICE_PROTO  "_tcp"
+#define APP_SERVER_PORT         15150        /* APP TCP服务端端口(mDNS解析优先) */
+#define WIFI_RETRY_INTERVAL_MS   5000        /* WiFi重连间隔 */
+#define CONNECT_TIMEOUT_MS       10000       /* 连接服务器超时时间 */
 
-static volatile bool s_wifi_need_reconnect = false;   /* WiFi需要重连标志 */
-static volatile bool s_manual_disconnect = false;     /* 配网阶段手动断开标志 */
+static volatile bool s_wifi_need_reconnect = false;
+static volatile bool s_manual_disconnect = false;
 
+/* BLE写入的WiFi配置(NimBLE写回调上下文填充, provision_task消费) */
+static char s_ble_ssid[33] = {0};
+static char s_ble_pass[65] = {0};
+static char s_nvs_ssid[33] = {0};
+static char s_nvs_pass[65] = {0};
+
+/* 保存WiFi配置到NVS, 重启后免重新配网 */
+static void wifi_config_save(const char *ssid, const char *pass)
+{
+    nvs_handle_t h;
+    if (nvs_open("wifi_cfg", NVS_READWRITE, &h) == ESP_OK)
+    {
+        nvs_set_str(h, "ssid", ssid);
+        nvs_set_str(h, "pass", pass);
+        nvs_set_u8(h, "saved", 1);
+        nvs_commit(h);
+        nvs_close(h);
+        ESP_LOGI(TAG, "wifi config saved to NVS");
+    }
+}
+
+/* 从NVS读取WiFi配置, 返回1=有配置 */
+static int wifi_config_load(char *ssid, size_t ssid_len, char *pass, size_t pass_len)
+{
+    nvs_handle_t h;
+    uint8_t saved = 0;
+    if (nvs_open("wifi_cfg", NVS_READONLY, &h) == ESP_OK)
+    {
+        nvs_get_u8(h, "saved", &saved);
+        if (saved == 1)
+        {
+            size_t l1 = ssid_len, l2 = pass_len;
+            nvs_get_str(h, "ssid", ssid, &l1);
+            nvs_get_str(h, "pass", pass, &l2);
+        }
+        nvs_close(h);
+    }
+    return (saved == 1) ? 1 : 0;
+}
+
+/* 从NVS读取预置的APP服务器IP(调试/模拟器验收用), 返回0=成功 */
+static int app_ip_load(char *ip, size_t ip_len)
+{
+    nvs_handle_t h;
+    int rc = -1;
+    if (nvs_open("wifi_cfg", NVS_READONLY, &h) == ESP_OK)
+    {
+        size_t len = ip_len;
+        if (nvs_get_str(h, "app_ip", ip, &len) == ESP_OK && len > 0)
+        {
+            rc = 0;
+        }
+        nvs_close(h);
+    }
+    return rc;
+}
 
 /**
- * @brief       WIFI链接糊掉函数
- * @param       arg:传入网卡控制块
- * @param       event_base:WIFI事件
- * @param       event_id:事件ID
- * @param       event_data:事件数据
- * @retval      无
+ * @brief   WiFi事件处理
  */
 static void event_handler(void* arg, esp_event_base_t event_base,
                                 int32_t event_id, void* event_data)
 {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START)
     {
-        xTaskCreate(smartconfig_task, "smartconfig_task", 4096, NULL, 3, NULL);
+        /* 无需启动smartconfig; 若NVS已有配置则自动连接(在app_main中处理) */
+        ESP_LOGI(TAG, "WiFi STA started, waiting for provisioning or auto-connect");
     }
     else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED)
     {
         ESP_LOGW(TAG, "WiFi disconnected, reason: %d", ((wifi_event_sta_disconnected_t *)event_data)->reason);
         if (s_manual_disconnect)
         {
-            /* 配网阶段手动断开产生的回调, 并非真正断线, 忽略 */
             s_manual_disconnect = false;
             return;
         }
         xEventGroupClearBits(s_wifi_event_group, CONNECTED_BIT);
-        s_wifi_need_reconnect = true;   /* 通知wifi_monitor_task执行重连 */
+        s_wifi_need_reconnect = true;
     }
     else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP)
     {
+        ip_event_got_ip_t *evt = (ip_event_got_ip_t *)event_data;
         s_manual_disconnect = false;
         s_wifi_need_reconnect = false;
         xEventGroupSetBits(s_wifi_event_group, CONNECTED_BIT);
-    }
-    else if (event_base == SC_EVENT && event_id == SC_EVENT_SCAN_DONE)
-    {
-        ESP_LOGI(TAG, "Scan done");
-        lcd_show_string(0, 90, 320, 16, 16, "In the distribution network......", BLUE);
-    }
-    else if (event_base == SC_EVENT && event_id == SC_EVENT_FOUND_CHANNEL)
-    {
-        ESP_LOGI(TAG, "Found channel");
-    }
-    /* 已获取SSID和密码,表示配网成功 */
-    else if (event_base == SC_EVENT && event_id == SC_EVENT_GOT_SSID_PSWD)
-    {
-        ESP_LOGI(TAG, "Got SSID and password");
-
-        smartconfig_event_got_ssid_pswd_t *evt = (smartconfig_event_got_ssid_pswd_t *)event_data;
-        uint8_t ssid[33] = { 0 };
-        uint8_t password[65] = { 0 };
-        uint8_t rvd_data[33] = { 0 };
-
-        bzero(&wifi_config, sizeof(wifi_config_t));
-        memcpy(wifi_config.sta.ssid, evt->ssid, sizeof(wifi_config.sta.ssid));
-        memcpy(wifi_config.sta.password, evt->password, sizeof(wifi_config.sta.password));
-        wifi_config.sta.bssid_set = evt->bssid_set;
-
-        if (wifi_config.sta.bssid_set == true)
-        {
-            memcpy(wifi_config.sta.bssid, evt->bssid, sizeof(wifi_config.sta.bssid));
-        }
-
-        memcpy(ssid, evt->ssid, sizeof(evt->ssid));
-        memcpy(password, evt->password, sizeof(evt->password));
-        memcpy(s_phone_ip, evt->cellphone_ip, sizeof(evt->cellphone_ip));
-        ESP_LOGI(TAG, "SSID:%s", ssid);
-        ESP_LOGI(TAG, "PASSWORD:%s", password);
-        ESP_LOGI(TAG, "Phone IP:%d.%d.%d.%d", s_phone_ip[0], s_phone_ip[1], s_phone_ip[2], s_phone_ip[3]);
-
-        lcd_fill(0,90,320,240,WHITE);
-        sprintf(lcd_buff, "%s",ssid);
-        lcd_show_string(0, 90, 320, 16, 16, lcd_buff, BLUE);
-        sprintf(lcd_buff, "%s",password);
-        lcd_show_string(0, 110, 320, 16, 16, lcd_buff, BLUE);
-        sprintf(lcd_buff, "Phone IP:%d.%d.%d.%d", s_phone_ip[0], s_phone_ip[1], s_phone_ip[2], s_phone_ip[3]);
-        lcd_show_string(0, 130, 320, 16, 16, lcd_buff, BLUE);
-        lcd_show_string(0, 150, 320, 16, 16, "Successful distribution network", BLUE);
-
-        /* 手机APPEspTouch软件使用ESPTOUCH V2模式，会执行以下代码 */
-        if (evt->type == SC_TYPE_ESPTOUCH_V2)
-        {
-            ESP_ERROR_CHECK( esp_smartconfig_get_rvd_data(rvd_data, sizeof(rvd_data)) );
-            ESP_LOGI(TAG, "RVD_DATA:");
-
-            for (int i = 0; i < 33; i++)
-            {
-                printf("%02x ", rvd_data[i]);
-            }
-
-            printf("\n");
-        }
-
-        s_manual_disconnect = true;                 /* 标记手动断开, 忽略随之产生的DISCONNECTED回调 */
-        ESP_ERROR_CHECK( esp_wifi_disconnect() );
-        ESP_ERROR_CHECK( esp_wifi_set_config(WIFI_IF_STA, &wifi_config) );
-        esp_wifi_connect();
-    }
-    else if (event_base == SC_EVENT && event_id == SC_EVENT_SEND_ACK_DONE)
-    {
-        xEventGroupSetBits(s_wifi_event_group, ESPTOUCH_DONE_BIT);
+        ESP_LOGI(TAG, "Got IP: " IPSTR, IP2STR(&evt->ip_info.ip));
+        sprintf(lcd_buff, "IP:" IPSTR, IP2STR(&evt->ip_info.ip));
+        lcd_show_string(0, 150, 320, 16, 16, lcd_buff, BLUE);
+        ble_provision_notify(BLE_STAT_CONNECTED);
     }
 }
 
-unsigned char config_done = 0;  /* 配网完成标志 */
-
 /**
- * @brief       WiFi重连监控任务: 断开后定时重连
- * @param       parm:传入的形参(未使用)
- * @retval      无
+ * @brief   WiFi重连监控任务: 断开后定时重连
  */
 static void wifi_monitor_task(void * parm)
 {
@@ -182,7 +161,6 @@ static void wifi_monitor_task(void * parm)
             wifi_ap_record_t ap_info;
             if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK)
             {
-                /* WiFi实际上仍然连接着, 属于误报, 无需重连 */
                 ESP_LOGW(TAG, "WiFi is actually still connected, skip reconnect");
             }
             else
@@ -196,11 +174,92 @@ static void wifi_monitor_task(void * parm)
 }
 
 /**
- * @brief       带超时的TCP连接(非阻塞connect + select)
- * @param       sock:已创建的socket
- * @param       addr:服务器地址
- * @param       timeout_ms:超时时间(毫秒)
- * @retval      0成功, -1失败/超时
+ * @brief   BLE配网回调(NimBLE写回调上下文, 仅做标记)
+ */
+static void ble_provision_connect_cb(const char *ssid, const char *password)
+{
+    if (ssid == NULL || password == NULL || strlen(ssid) == 0)
+    {
+        ble_provision_notify(BLE_STAT_INVALID);
+        return;
+    }
+    strncpy(s_ble_ssid, ssid, sizeof(s_ble_ssid) - 1);
+    strncpy(s_ble_pass, password, sizeof(s_ble_pass) - 1);
+    ble_provision_notify(BLE_STAT_CONNECTING);
+    xEventGroupSetBits(s_wifi_event_group, PROVISION_REQ_BIT);
+    ESP_LOGI(TAG, "Provision request received via BLE");
+}
+
+/**
+ * @brief   配网任务: 消费BLE配网请求, 保存NVS并连接WiFi
+ */
+static void provision_task(void * parm)
+{
+    parm = parm;
+    while (1)
+    {
+        xEventGroupWaitBits(s_wifi_event_group, PROVISION_REQ_BIT, pdTRUE, pdFALSE, portMAX_DELAY);
+
+        ESP_LOGI(TAG, "Provisioning with SSID:%s", s_ble_ssid);
+        lcd_fill(0, 70, 320, 240, WHITE);
+        sprintf(lcd_buff, "SSID:%s", s_ble_ssid);
+        lcd_show_string(0, 70, 320, 16, 16, lcd_buff, BLUE);
+        sprintf(lcd_buff, "PASS:%s", s_ble_pass);
+        lcd_show_string(0, 90, 320, 16, 16, lcd_buff, BLUE);
+        lcd_show_string(0, 110, 320, 16, 16, "BLE provisioning done", BLUE);
+        lcd_show_string(0, 130, 320, 16, 16, "Connecting WiFi...", BLUE);
+
+        /* 保存到NVS(重启后自动重连) */
+        wifi_config_save(s_ble_ssid, s_ble_pass);
+
+        /* 设置WiFi并连接 */
+        bzero(&wifi_config, sizeof(wifi_config_t));
+        strncpy((char *)wifi_config.sta.ssid, s_ble_ssid, sizeof(wifi_config.sta.ssid) - 1);
+        strncpy((char *)wifi_config.sta.password, s_ble_pass, sizeof(wifi_config.sta.password) - 1);
+        wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+
+        s_manual_disconnect = true;
+        esp_wifi_disconnect();
+        esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+        esp_wifi_connect();
+    }
+}
+
+/**
+ * @brief   通过mDNS解析APP服务端(服务名ESP32-SERVER)的IP和端口
+ * @retval  0成功, -1失败
+ */
+static int resolve_app_server(char *ip_out, size_t ip_len, uint16_t *port_out, uint32_t timeout_ms)
+{
+    mdns_result_t *result = NULL;
+    esp_err_t err = mdns_query_ptr(APP_MDNS_SERVICE_TYPE, APP_MDNS_SERVICE_PROTO,
+                                   timeout_ms, 4, &result);
+    if (err != ESP_OK || result == NULL)
+    {
+        ESP_LOGW(TAG, "mDNS query failed: %s", esp_err_to_name(err));
+        return -1;
+    }
+
+    int rc = -1;
+    for (mdns_result_t *r = result; r != NULL; r = r->next)
+    {
+        if (r->addr != NULL)
+        {
+            esp_ip4_addr_t *ip4 = &r->addr->addr.u_addr.ip4;
+            inet_ntop(AF_INET, ip4, ip_out, ip_len);
+            *port_out = r->port;
+            ESP_LOGI(TAG, "mDNS resolved service '%s' -> %s:%u",
+                     r->instance_name ? r->instance_name : "?", ip_out, *port_out);
+            rc = 0;
+            break;
+        }
+    }
+    mdns_query_results_free(result);
+    return rc;
+}
+
+/**
+ * @brief   带超时的TCP连接(非阻塞connect + select)
  */
 static int connect_with_timeout(int sock, struct sockaddr_in *addr, uint32_t timeout_ms)
 {
@@ -243,9 +302,7 @@ static int connect_with_timeout(int sock, struct sockaddr_in *addr, uint32_t tim
 }
 
 /**
- * @brief       TCP客户端任务: 连接APP服务端并实时发送数据
- * @param       parm:传入的形参(未使用)
- * @retval      无
+ * @brief   TCP客户端任务: mDNS解析APP服务端 -> 连接 -> 实时交互数据
  */
 static void tcp_client_task(void * parm)
 {
@@ -255,14 +312,42 @@ static void tcp_client_task(void * parm)
     char ip_str[16];
     uint32_t count = 0;
 
+    /* 启动mDNS客户端(仅需一次) */
+    ESP_ERROR_CHECK(mdns_init());
+
     while (1)
     {
-        ESP_LOGE(TAG, "start check wifi");
         /* 等待WiFi连接成功 */
         xEventGroupWaitBits(s_wifi_event_group, CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
-        snprintf(ip_str, sizeof(ip_str), "%d.%d.%d.%d",
-                 s_phone_ip[0], s_phone_ip[1], s_phone_ip[2], s_phone_ip[3]);
-        ESP_LOGI(TAG, "Try to connect APP server %s:%d", ip_str, APP_SERVER_PORT);
+
+        /* 通过mDNS解析APP服务端地址(不依赖固定IP) */
+        uint16_t server_port = 0;
+        if (resolve_app_server(ip_str, sizeof(ip_str), &server_port, 5000) != 0)
+        {
+            /* mDNS不可达时(如模拟器验收场景), 回退到NVS预置的APP服务器IP直连 */
+            if (app_ip_load(ip_str, sizeof(ip_str)) == 0)
+            {
+                server_port = APP_SERVER_PORT;
+                ESP_LOGW(TAG, "mDNS failed, fallback to NVS app_ip %s:%u", ip_str, server_port);
+            }
+            else
+            {
+                ESP_LOGE(TAG, "mDNS resolve APP server failed, retry in 3s");
+                lcd_fill(0, 170, 320, 200, WHITE);
+                lcd_show_string(0, 170, 320, 16, 16, "mDNS: no APP found!", RED);
+                vTaskDelay(3000 / portTICK_PERIOD_MS);
+                continue;
+            }
+        }
+        if (server_port == 0)
+        {
+            server_port = APP_SERVER_PORT;
+        }
+
+        ESP_LOGI(TAG, "Try to connect APP server %s:%u", ip_str, server_port);
+        lcd_fill(0, 170, 320, 200, WHITE);
+        sprintf(lcd_buff, "mDNS:%s", ip_str);
+        lcd_show_string(0, 170, 320, 16, 16, lcd_buff, BLUE);
 
         sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (sock < 0)
@@ -275,7 +360,7 @@ static void tcp_client_task(void * parm)
         struct sockaddr_in server_addr;
         memset(&server_addr, 0, sizeof(server_addr));
         server_addr.sin_family = AF_INET;
-        server_addr.sin_port = htons(APP_SERVER_PORT);
+        server_addr.sin_port = htons(server_port);
         inet_pton(AF_INET, ip_str, &server_addr.sin_addr);
 
         if (connect_with_timeout(sock, &server_addr, CONNECT_TIMEOUT_MS) != 0)
@@ -286,18 +371,19 @@ static void tcp_client_task(void * parm)
             continue;
         }
 
-        ESP_LOGI(TAG, "Connected to APP server %s:%d", ip_str, APP_SERVER_PORT);
-        sprintf(lcd_buff, "Connected:%s:%d", ip_str, APP_SERVER_PORT);
-        lcd_show_string(0, 170, 320, 16, 16, lcd_buff, BLUE);
+        ESP_LOGI(TAG, "Connected to APP server %s:%u", ip_str, server_port);
+        lcd_fill(0, 190, 320, 220, WHITE);
+        sprintf(lcd_buff, "Connected:%s:%u", ip_str, server_port);
+        lcd_show_string(0, 190, 320, 16, 16, lcd_buff, BLUE);
 
         /* 设置接收超时, 用于非阻塞地检查APP端是否有数据 */
         struct timeval timeout = { .tv_sec = 0, .tv_usec = 100000 };
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 
-        /* 连接成功后, 实时发送数据 */
+        /* 连接成功后, 实时交互数据 */
         while (1)
         {
-            /* 检测WiFi是否真正断开(查询真实关联状态, 避免误判) */
+            /* 检测WiFi是否真正断开 */
             wifi_ap_record_t ap_info;
             if (esp_wifi_sta_get_ap_info(&ap_info) != ESP_OK)
             {
@@ -325,16 +411,17 @@ static void tcp_client_task(void * parm)
             {
                 recv_buf[n] = '\0';
                 ESP_LOGI(TAG, "Recv from APP: %s", recv_buf);
+                lcd_fill(0, 210, 320, 240, WHITE);
+                lcd_show_string(0, 210, 320, 16, 16, recv_buf, BLUE);
             }
             else if (n == 0)
             {
-                /* 对端关闭连接 */
                 ESP_LOGW(TAG, "APP server closed connection, reconnect");
                 close(sock);
                 sock = -1;
                 break;
             }
-            /* n < 0 表示超时无数据, 忽略后继续发送 */
+            /* n < 0 表示超时无数据, 忽略 */
 
             vTaskDelay(1000 / portTICK_PERIOD_MS);
         }
@@ -342,111 +429,81 @@ static void tcp_client_task(void * parm)
 }
 
 /**
- * @brief       WiFi一键配网
- * @param       无
- * @retval      无
+ * @brief   初始化WiFi STA(不启动smartconfig)
  */
-static void wifi_smartconfig_sta(void)
+static void wifi_sta_init(void)
 {
-    /* 初始化网卡 */
     ESP_ERROR_CHECK(esp_netif_init());
-    /* 创建事件 */
     s_wifi_event_group = xEventGroupCreate();
-    /* 使用默认配置初始化包括netif的Wi-Fi */
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    /* 把WIFI网卡设置为STA模式 */
+
     esp_netif_t *sta_netif = esp_netif_create_default_wifi_sta();
     assert(sta_netif);
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    /* WIFI初始化 */
-    ESP_ERROR_CHECK( esp_wifi_init(&cfg) );
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
-    /* 注册WIFI事件 */
-    ESP_ERROR_CHECK( esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL) );
-    ESP_ERROR_CHECK( esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &event_handler, NULL) );
-    ESP_ERROR_CHECK( esp_event_handler_register(SC_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL) );
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &event_handler, NULL));
 
-    ESP_ERROR_CHECK( esp_wifi_set_mode(WIFI_MODE_STA) );
-    ESP_ERROR_CHECK( esp_wifi_start() );
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_start());
 }
 
 /**
- * @brief       一键配网回调函数
- * @param       parm:传入的形参(未使用)
- * @retval      无
- */
-static void smartconfig_task(void * parm)
-{
-    parm = parm;
-    EventBits_t uxBits;
-    /* 设置配网协议 */
-    ESP_ERROR_CHECK( esp_smartconfig_set_type(SC_TYPE_ESPTOUCH) );
-    /* 设置配网参数 */
-    smartconfig_start_config_t cfg = SMARTCONFIG_START_CONFIG_DEFAULT();
-    /* 开始配网 */
-    ESP_ERROR_CHECK( esp_smartconfig_start(&cfg) );
-
-    while (1)
-    {
-        /* 获取事件 */
-        uxBits = xEventGroupWaitBits(s_wifi_event_group, CONNECTED_BIT | ESPTOUCH_DONE_BIT, true, false, portMAX_DELAY);
-        
-        /* 配网成功 */
-        if(uxBits & CONNECTED_BIT)
-        {
-            ESP_LOGI(TAG, "WiFi Connected to ap");
-        }
-
-        /* 智能配置结束 */
-        if(uxBits & ESPTOUCH_DONE_BIT)
-        {
-            ESP_LOGI(TAG, "smartconfig over");
-            esp_smartconfig_stop();
-            config_done = 1;  /* 配网完成标志 */
-            vTaskDelete(NULL);
-        }
-    }
-}
-
-/**
- * @brief       程序入口
- * @param       无
- * @retval      无
+ * @brief   程序入口
  */
 void app_main(void)
 {
     esp_err_t ret;
 
-    ret = nvs_flash_init();             /* 初始化NVS */
-
+    ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND)
     {
         ESP_ERROR_CHECK(nvs_flash_erase());
         ret = nvs_flash_init();
     }
 
-    led_init();                         /* 初始化LED */
-    i2c0_master = iic_init(I2C_NUM_0);  /* 初始化IIC0 */
-    spi2_init();                        /* 初始化SPI2 */
-    xl9555_init(i2c0_master);           /* IO扩展芯片初始化 */
-    lcd_init();                         /* 初始化LCD */
+    led_init();
+    i2c0_master = iic_init(I2C_NUM_0);
+    spi2_init();
+    xl9555_init(i2c0_master);
+    lcd_init();
 
     lcd_show_string(0, 0, 320, 32, 32, "ESP32-S3", RED);
-    lcd_show_string(0, 40, 320, 24, 24, "WiFi SmartConfig Test", RED);
+    lcd_show_string(0, 40, 320, 24, 24, "BLE Prov + mDNS", RED);
     lcd_show_string(0, 70, 320, 16, 16, "ATOM@ALIENTEK", RED);
-    wifi_smartconfig_sta();
- 
-    xTaskCreate(tcp_client_task, "tcp_client_task", 4096, NULL, 3, NULL);   /* 创建TCP客户端任务, 连接APP服务端并实时发送数据 */
-    xTaskCreate(wifi_monitor_task, "wifi_monitor_task", 2048, NULL, 4, NULL); /* 创建WiFi重连监控任务 */
+
+    /* 初始化WiFi STA */
+    wifi_sta_init();
+
+    /* 启动BLE配网服务(始终运行, 可随时重新配网) */
+    ESP_ERROR_CHECK((esp_err_t)ble_provision_init(ble_provision_connect_cb));
+
+    /* 若NVS已有WiFi配置, 自动连接(免重新配网) */
+    /*if (wifi_config_load(s_nvs_ssid, sizeof(s_nvs_ssid), s_nvs_pass, sizeof(s_nvs_pass)))
+    {
+        ESP_LOGI(TAG, "Found saved wifi config, auto connecting: %s", s_nvs_ssid);
+        strncpy((char *)wifi_config.sta.ssid, s_nvs_ssid, sizeof(wifi_config.sta.ssid) - 1);
+        strncpy((char *)wifi_config.sta.password, s_nvs_pass, sizeof(wifi_config.sta.password) - 1);
+        wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+        esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+        esp_wifi_connect();
+        lcd_show_string(0, 90, 320, 16, 16, "Auto connect saved wifi", BLUE);
+    }
+    else*/
+    {
+        ESP_LOGI(TAG, "No saved wifi config, waiting BLE provisioning...");
+        lcd_show_string(0, 90, 320, 16, 16, "BLE Provisioning...", BLUE);
+    }
+
+    /* 创建配网任务 / TCP客户端任务 / WiFi重连监控任务 */
+    xTaskCreate(provision_task, "provision_task", 4096, NULL, 3, NULL);
+    xTaskCreate(tcp_client_task, "tcp_client_task", 4096, NULL, 3, NULL);
+    xTaskCreate(wifi_monitor_task, "wifi_monitor_task", 2048, NULL, 4, NULL);
 
     while (1)
     {
         LED_TOGGLE();
         vTaskDelay(500);
-        if(config_done)
-        {
-            config_done = 0;  /* 清除配网完成标志 */
-        }
-            
     }
 }

@@ -9,6 +9,19 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <uses-feature
+        android:name="android.hardware.bluetooth_le"
+        android:required="true" />
 
     <application
         android:name=".EspTouchApp"
@@ -42,6 +55,11 @@
             android:name="com.espressif.esptouch.android.v2.EspProvisioningActivity"
             android:exported="true"
             android:label="@string/esptouch2_provisioning_title"
+            android:screenOrientation="portrait" />
+        <activity
+            android:name="com.espressif.esptouch.android.main.BleServerActivity"
+            android:exported="false"
+            android:label="BLE配网 + TCP服务器"
             android:screenOrientation="portrait" />
     </application>
 

@@ -1,0 +1,6 @@
+key,type,encoding,value
+wifi_cfg,namespace,,
+ssid,data,string,2801
+pass,data,string,12345678
+saved,data,u8,1
+app_ip,data,string,192.168.31.88

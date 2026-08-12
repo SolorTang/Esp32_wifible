@@ -1,0 +1,44 @@
+# ESP-IDF build artifacts
+**/build/
+**/managed_components/
+**/dependencies.lock
+CMakeCache.txt
+**/cmake-build-*/
+*.ninja
+*.cmake
+*.a
+*.o
+*.obj
+*.lib
+*.d
+*.map
+*.elf
+*.bin
+*.hex
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Source Insight project cache
+SI/
+*.si4project/
+*.siproj
+*.sipr
+*.sisc
+*.sip_sym
+*.sip_xab
+*.bookmarks.xml
+
+# Android build artifacts
+**/.gradle/
+**/build/
+*.apk
+*.class
+*.dex
+*.jar
+
+# Logs & temp
+*.log
+_*.tmp

@@ -1,0 +1,534 @@
+package com.espressif.esptouch.android.main;
+
+import com.espressif.esptouch.android.R;
+
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothGatt;
+import android.bluetooth.BluetoothGattCallback;
+import android.bluetooth.BluetoothGattCharacteristic;
+import android.bluetooth.BluetoothGattDescriptor;
+import android.bluetooth.BluetoothGattService;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.le.BluetoothLeScanner;
+import android.bluetooth.le.ScanCallback;
+import android.bluetooth.le.ScanFilter;
+import android.bluetooth.le.ScanResult;
+import android.bluetooth.le.ScanSettings;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.ParcelUuid;
+import android.text.TextUtils;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.annotation.NonNull;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.app.ActivityCompat;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.PrintWriter;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
+
+public class BleServerActivity extends AppCompatActivity {
+
+    /* ESP32 配网 GATT 服务 UUID(与固件一致) */
+    private static final UUID SVC_UUID = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb");
+    private static final UUID SSID_UUID = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb");
+    private static final UUID PASS_UUID = UUID.fromString("0000ffe2-0000-1000-8000-00805f9b34fb");
+    private static final UUID CMD_UUID = UUID.fromString("0000ffe3-0000-1000-8000-00805f9b34fb");
+    private static final UUID STAT_UUID = UUID.fromString("0000ffe4-0000-1000-8000-00805f9b34fb");
+
+    private static final String DEVICE_NAME_PREFIX = "ESP32-S3-PROV";
+
+    /* compileSdk 30 无 API 31 权限常量, 直接使用字符串(运行时生效) */
+    private static final String PERM_BLUETOOTH_SCAN = "android.permission.BLUETOOTH_SCAN";
+    private static final String PERM_BLUETOOTH_CONNECT = "android.permission.BLUETOOTH_CONNECT";
+    private static final int ANDROID_S = 31;
+    private static final String NSD_SERVICE_NAME = "ESP32-SERVER";
+    private static final String NSD_SERVICE_TYPE = "_esp32server._tcp";
+    private static final int SERVER_PORT = 15150;
+
+    private static final int REQ_PERMISSION = 100;
+    private static final long SCAN_TIMEOUT_MS = 15000;
+
+    /* ---- 系统服务 ---- */
+    private BluetoothManager mBtManager;
+    private BluetoothAdapter mBtAdapter;
+    private BluetoothLeScanner mScanner;
+    private NsdManager mNsdManager;
+    private final Handler mHandler = new Handler(Looper.getMainLooper());
+
+    /* ---- BLE 状态 ---- */
+    private BluetoothGatt mGatt;
+    private BluetoothGattCharacteristic mSsidChar;
+    private BluetoothGattCharacteristic mPassChar;
+    private BluetoothGattCharacteristic mCmdChar;
+    private BluetoothGattCharacteristic mStatChar;
+    private boolean mBleReady;
+
+    /* ---- TCP 服务端 ---- */
+    private ServerSocket mServerSocket;
+    private TcpServerThread mTcpThread;
+
+    /* ---- UI ---- */
+    private TextView mBtStateTv;
+    private TextView mServerStateTv;
+    private TextView mLogTv;
+    private EditText mSsidEt;
+    private EditText mPassEt;
+    private Button mScanBtn;
+    private Button mProvisionBtn;
+    private ScrollView mLogScroll;
+    private int mDataCount;
+
+    private final StringBuilder mLogBuilder = new StringBuilder();
+
+    /* ================= 生命周期 ================= */
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_ble_server);
+
+        mBtStateTv = findViewById(R.id.btStateTv);
+        mServerStateTv = findViewById(R.id.serverStateTv);
+        mLogTv = findViewById(R.id.logTv);
+        mLogScroll = findViewById(R.id.logScroll);
+        mSsidEt = findViewById(R.id.ssidEt);
+        mPassEt = findViewById(R.id.passEt);
+        mScanBtn = findViewById(R.id.scanBtn);
+        mProvisionBtn = findViewById(R.id.provisionBtn);
+
+        mScanBtn.setOnClickListener(v -> startBleScan());
+        mProvisionBtn.setOnClickListener(v -> provisionViaBle());
+
+        /* 自动填充当前 WiFi 名称 */
+        fillCurrentSsid();
+
+        if (!checkPermissions()) {
+            requestPermissions();
+            return;
+        }
+        initBle();
+        startTcpServer();
+        startNsdService();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        stopBle();
+        stopTcpServer();
+        stopNsdService();
+    }
+
+    /* ================= 权限 ================= */
+
+    private boolean checkPermissions() {
+        List<String> need = new ArrayList<>();
+        if (Build.VERSION.SDK_INT >= ANDROID_S) {
+            if (checkSelfPermission(PERM_BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
+                need.add(PERM_BLUETOOTH_SCAN);
+            }
+            if (checkSelfPermission(PERM_BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                need.add(PERM_BLUETOOTH_CONNECT);
+            }
+        } else {
+            if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                need.add(Manifest.permission.ACCESS_FINE_LOCATION);
+            }
+        }
+        return need.isEmpty();
+    }
+
+    private void requestPermissions() {
+        List<String> need = new ArrayList<>();
+        if (Build.VERSION.SDK_INT >= ANDROID_S) {
+            need.add(PERM_BLUETOOTH_SCAN);
+            need.add(PERM_BLUETOOTH_CONNECT);
+        } else {
+            need.add(Manifest.permission.ACCESS_FINE_LOCATION);
+        }
+        ActivityCompat.requestPermissions(this, need.toArray(new String[0]), REQ_PERMISSION);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_PERMISSION) {
+            boolean granted = grantResults.length > 0;
+            for (int r : grantResults) {
+                granted = granted && r == PackageManager.PERMISSION_GRANTED;
+            }
+            if (granted) {
+                initBle();
+                startTcpServer();
+                startNsdService();
+            } else {
+                Toast.makeText(this, "需要蓝牙与定位权限才能使用", Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    /* ================= BLE ================= */
+
+    @SuppressLint("MissingPermission")
+    private void initBle() {
+        mBtManager = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
+        if (mBtManager == null) {
+            appendLog("此设备不支持蓝牙");
+            return;
+        }
+        mBtAdapter = mBtManager.getAdapter();
+        if (mBtAdapter == null || !mBtAdapter.isEnabled()) {
+            mBtStateTv.setText("蓝牙状态: 未开启(请先打开蓝牙)");
+            appendLog("请先打开手机蓝牙");
+            return;
+        }
+        mBtStateTv.setText("蓝牙状态: 已开启");
+        mScanner = mBtAdapter.getBluetoothLeScanner();
+    }
+
+    @SuppressLint("MissingPermission")
+    private void startBleScan() {
+        if (mBtAdapter == null || mScanner == null) {
+            Toast.makeText(this, "蓝牙未就绪", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        appendLog("正在扫描 ESP32 设备(" + DEVICE_NAME_PREFIX + ")...");
+        mScanBtn.setEnabled(false);
+
+        List<ScanFilter> filters = new ArrayList<>();
+        filters.add(new ScanFilter.Builder()
+                .setServiceUuid(new ParcelUuid(SVC_UUID))
+                .build());
+
+        ScanSettings settings = new ScanSettings.Builder()
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .build();
+
+        mScanner.startScan(filters, settings, mScanCallback);
+
+        /* 15s 超时停止扫描 */
+        mHandler.postDelayed(() -> {
+            if (mScanner != null) {
+                mScanner.stopScan(mScanCallback);
+            }
+            mScanBtn.setEnabled(true);
+            if (!mBleReady) {
+                appendLog("扫描超时, 请确认 ESP32 已上电并处于配网状态");
+            }
+        }, SCAN_TIMEOUT_MS);
+    }
+
+    private final ScanCallback mScanCallback = new ScanCallback() {
+        @SuppressLint("MissingPermission")
+        @Override
+        public void onScanResult(int callbackType, ScanResult result) {
+            BluetoothDevice device = result.getDevice();
+            String name = device.getName();
+            /* 按设备名或服务UUID过滤 */
+            if ((name != null && name.contains(DEVICE_NAME_PREFIX))) {
+                mScanner.stopScan(mScanCallback);
+                mScanBtn.setEnabled(true);
+                appendLog("发现设备: " + name + " (" + device.getAddress() + ")");
+                connectToDevice(device);
+            }
+        }
+
+        @Override
+        public void onScanFailed(int errorCode) {
+            mScanBtn.setEnabled(true);
+            appendLog("扫描失败, code=" + errorCode);
+        }
+    };
+
+    @SuppressLint("MissingPermission")
+    private void connectToDevice(BluetoothDevice device) {
+        appendLog("正在连接 " + device.getName());
+        mGatt = device.connectGatt(this, false, mGattCallback);
+    }
+
+    private final BluetoothGattCallback mGattCallback = new BluetoothGattCallback() {
+        @SuppressLint("MissingPermission")
+        @Override
+        public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
+            if (newState == BluetoothGatt.STATE_CONNECTED) {
+                appendLog("BLE 已连接, 发现服务中...");
+                gatt.discoverServices();
+            } else if (newState == BluetoothGatt.STATE_DISCONNECTED) {
+                mBleReady = false;
+                appendLog("BLE 已断开");
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        @Override
+        public void onServicesDiscovered(BluetoothGatt gatt, int status) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                appendLog("服务发现失败, status=" + status);
+                return;
+            }
+            BluetoothGattService svc = gatt.getService(SVC_UUID);
+            if (svc == null) {
+                appendLog("未找到配网服务, 请确认固件已烧录");
+                return;
+            }
+            mSsidChar = svc.getCharacteristic(SSID_UUID);
+            mPassChar = svc.getCharacteristic(PASS_UUID);
+            mCmdChar = svc.getCharacteristic(CMD_UUID);
+            mStatChar = svc.getCharacteristic(STAT_UUID);
+
+            if (mStatChar != null) {
+                gatt.setCharacteristicNotification(mStatChar, true);
+                BluetoothGattDescriptor desc = mStatChar.getDescriptor(
+                        UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"));
+                if (desc != null) {
+                    desc.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                    gatt.writeDescriptor(desc);
+                }
+                gatt.readCharacteristic(mStatChar);
+            }
+            mBleReady = true;
+            appendLog("配网服务就绪, 请输入 WiFi 信息后点击配网");
+        }
+
+        @Override
+        public void onCharacteristicRead(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, int status) {
+            if (status == BluetoothGatt.GATT_SUCCESS && characteristic.getUuid().equals(STAT_UUID)) {
+                appendLog("当前设备状态: " + characteristic.getStringValue(0));
+            }
+        }
+
+        @Override
+        public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic) {
+            if (characteristic.getUuid().equals(STAT_UUID)) {
+                String status = characteristic.getStringValue(0);
+                appendLog("配网状态: " + status);
+                if ("WIFI_CONNECTED".equals(status)) {
+                    Toast.makeText(BleServerActivity.this, "配网成功! 设备已连接WiFi", Toast.LENGTH_LONG).show();
+                    mProvisionBtn.setEnabled(true);
+                } else if ("WIFI_FAILED".equals(status)) {
+                    Toast.makeText(BleServerActivity.this, "配网失败, 请检查 WiFi 密码", Toast.LENGTH_LONG).show();
+                    mProvisionBtn.setEnabled(true);
+                }
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        @Override
+        public void onCharacteristicWrite(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, int status) {
+            appendLog("已写入: " + characteristic.getUuid().toString().substring(4, 8) + "  status=" + status);
+        }
+    };
+
+    @SuppressLint("MissingPermission")
+    private void provisionViaBle() {
+        String ssid = mSsidEt.getText().toString().trim();
+        String pass = mPassEt.getText().toString().trim();
+        if (TextUtils.isEmpty(ssid)) {
+            Toast.makeText(this, "请输入 WiFi 名称", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!mBleReady || mGatt == null || mSsidChar == null) {
+            Toast.makeText(this, "请先扫描并连接 ESP32", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        mProvisionBtn.setEnabled(false);
+        appendLog("发送配网信息: SSID=" + ssid + " PASS=" + pass);
+
+        mSsidChar.setValue(ssid);
+        mSsidChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        mGatt.writeCharacteristic(mSsidChar);
+
+        mPassChar.setValue(pass);
+        mPassChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        mGatt.writeCharacteristic(mPassChar);
+
+        mCmdChar.setValue("CONNECT");
+        mCmdChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+        mGatt.writeCharacteristic(mCmdChar);
+    }
+
+    @SuppressLint("MissingPermission")
+    private void stopBle() {
+        if (mScanner != null) {
+            mScanner.stopScan(mScanCallback);
+        }
+        if (mGatt != null) {
+            mGatt.disconnect();
+            mGatt.close();
+            mGatt = null;
+        }
+    }
+
+    /* ================= TCP 服务端 ================= */
+
+    private void startTcpServer() {
+        mTcpThread = new TcpServerThread();
+        mTcpThread.start();
+    }
+
+    private void stopTcpServer() {
+        if (mTcpThread != null) {
+            mTcpThread.interrupt();
+            try {
+                if (mServerSocket != null) {
+                    mServerSocket.close();
+                }
+            } catch (IOException ignored) {
+            }
+            mTcpThread = null;
+        }
+    }
+
+    private class TcpServerThread extends Thread {
+        @Override
+        public void run() {
+            try {
+                mServerSocket = new ServerSocket(SERVER_PORT);
+                runOnUiThread(() -> mServerStateTv.setText("TCP Server: 已启动 (端口 " + SERVER_PORT + ")"));
+                appendLog("TCP 服务端已启动, 端口=" + SERVER_PORT);
+                while (!isInterrupted()) {
+                    final Socket client = mServerSocket.accept();
+                    runOnUiThread(() -> {
+                        appendLog("ESP32 已通过 TCP 连接: " + client.getInetAddress().getHostAddress());
+                        mServerStateTv.setText("TCP Server: ESP32 已连接");
+                    });
+                    new ClientThread(client).start();
+                }
+            } catch (IOException e) {
+                if (!isInterrupted()) {
+                    runOnUiThread(() -> mServerStateTv.setText("TCP Server: 启动失败 " + e.getMessage()));
+                }
+            }
+        }
+    }
+
+    private class ClientThread extends Thread {
+        private final Socket mClient;
+
+        ClientThread(Socket client) {
+            mClient = client;
+        }
+
+        @Override
+        public void run() {
+            try {
+                BufferedReader reader = new BufferedReader(new InputStreamReader(mClient.getInputStream()));
+                PrintWriter writer = new PrintWriter(mClient.getOutputStream(), true);
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    final String data = line;
+                    runOnUiThread(() -> {
+                        mDataCount++;
+                        appendLog("[" + mClient.getInetAddress().getHostAddress() + "] 收到数据: " + data
+                                + "   (累计 " + mDataCount + " 条)");
+                    });
+                    /* 回发确认, 展示双向交互 */
+                    writer.println("APP-ACK: 收到第 " + mDataCount + " 条数据");
+                }
+            } catch (IOException ignored) {
+            } finally {
+                try {
+                    mClient.close();
+                } catch (IOException ignored) {
+                }
+                runOnUiThread(() -> appendLog("ESP32 连接已断开"));
+            }
+        }
+    }
+
+    /* ================= mDNS 服务广播 ================= */
+
+    private void startNsdService() {
+        mNsdManager = (NsdManager) getSystemService(Context.NSD_SERVICE);
+        if (mNsdManager == null) {
+            appendLog("设备不支持 NsdManager(mDNS)");
+            return;
+        }
+        mNsdListener = new NsdManager.RegistrationListener() {
+            @Override
+            public void onServiceRegistered(NsdServiceInfo NsdServiceInfo) {
+                appendLog("mDNS 服务注册成功: " + NsdServiceInfo.getServiceName()
+                        + "." + NsdServiceInfo.getServiceType());
+            }
+
+            @Override
+            public void onRegistrationFailed(NsdServiceInfo serviceInfo, int errorCode) {
+                appendLog("mDNS 注册失败, error=" + errorCode);
+            }
+
+            @Override
+            public void onServiceUnregistered(NsdServiceInfo arg0) {
+            }
+
+            @Override
+            public void onUnregistrationFailed(NsdServiceInfo serviceInfo, int errorCode) {
+            }
+        };
+
+        NsdServiceInfo info = new NsdServiceInfo();
+        info.setServiceName(NSD_SERVICE_NAME);
+        info.setServiceType(NSD_SERVICE_TYPE);
+        info.setPort(SERVER_PORT);
+        mNsdManager.registerService(info, NsdManager.PROTOCOL_DNS_SD, mNsdListener);
+    }
+
+    private NsdManager.RegistrationListener mNsdListener;
+
+    private void stopNsdService() {
+        if (mNsdManager != null && mNsdListener != null) {
+            try {
+                mNsdManager.unregisterService(mNsdListener);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /* ================= 辅助 ================= */
+
+    private void fillCurrentSsid() {
+        try {
+            WifiUtil.SSID_INFO info = WifiUtil.getCurrentSsid(this);
+            if (info != null && info.ssid != null && !info.ssid.isEmpty()) {
+                mSsidEt.setText(info.ssid);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void appendLog(String msg) {
+        runOnUiThread(() -> {
+            String line = String.format(Locale.CHINA, "%s %s%n",
+                    new java.text.SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(new java.util.Date()), msg);
+            mLogBuilder.append(line);
+            /* 防止日志无限增长 */
+            if (mLogBuilder.length() > 20000) {
+                mLogBuilder.delete(0, 5000);
+            }
+            mLogTv.setText(mLogBuilder.toString());
+            mLogScroll.post(() -> mLogScroll.fullScroll(ScrollView.FOCUS_DOWN));
+        });
+    }
+}

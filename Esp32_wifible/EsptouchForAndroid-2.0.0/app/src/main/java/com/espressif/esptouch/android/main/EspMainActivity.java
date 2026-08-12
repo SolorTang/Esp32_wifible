@@ -20,7 +20,8 @@ import com.espressif.esptouch.android.v2.EspTouch2Activity;
 public class EspMainActivity extends AppCompatActivity {
     private static final String[] ITEMS = {
             "EspTouch",
-            "EspTouch V2"
+            "EspTouch V2",
+            "BLE配网 + TCP服务器"
     };
 
     @Override
@@ -50,6 +51,9 @@ public class EspMainActivity extends AppCompatActivity {
                         break;
                     case 1:
                         startActivity(new Intent(EspMainActivity.this, EspTouch2Activity.class));
+                        break;
+                    case 2:
+                        startActivity(new Intent(EspMainActivity.this, BleServerActivity.class));
                         break;
                 }
             });
