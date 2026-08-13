@@ -49,6 +49,7 @@ static char lcd_buff[100] = {0};
 static wifi_config_t wifi_config;
 
 /* mDNS服务名(APP端用NsdManager注册的实例名) */
+#define APP_MDNS_SERVICE_NAME   "ESP32-SERVER"
 #define APP_MDNS_SERVICE_TYPE   "_esp32server"
 #define APP_MDNS_SERVICE_PROTO  "_tcp"
 #define APP_SERVER_PORT         15150        /* APP TCP服务端端口(mDNS解析优先) */
@@ -238,40 +239,146 @@ static void provision_task(void * parm)
  */
 static int resolve_app_server(char *ip_out, size_t ip_len, uint16_t *port_out, uint32_t timeout_ms)
 {
-    mdns_result_t *result = NULL;
-    esp_err_t err = mdns_query_ptr(APP_MDNS_SERVICE_TYPE, APP_MDNS_SERVICE_PROTO,
-                                   timeout_ms, 4, &result);
-    if (err != ESP_OK || result == NULL)
-    {
-        ESP_LOGW(TAG, "mDNS query failed: %s", esp_err_to_name(err));
-        return -1;
-    }
+    /* 手动分步查询: PTR -> SRV -> A
+     * 原因1: esp-mdns 的 mdns_query_ptr 依赖响应包 additional 段自动关联 SRV/A 记录,
+     *        但 Android NSD 的响应中该关联偶发失败(host/port/addr 解析不出);
+     * 原因2: mDNS 使用 224.0.0.251 多播, WiFi 下多播易丢包, 查询偶发无响应.
+     * 因此独立分步查询并对 PTR/SRV 重试, Android 对每个查询都会正常应答 */
+    const int MAX_TRY = 3;
 
-    int rc = -1;
-    for (mdns_result_t *r = result; r != NULL; r = r->next)
+    /* 第1步: PTR 查询获取实例名 */
+    mdns_result_t *ptr_result = NULL;
+    const char *instance = NULL;
+    int ptr_ok = 0;
+    for (int attempt = 0; attempt < MAX_TRY && !ptr_ok; attempt++)
     {
-        /* 只取 IPv4 地址: addr 链表中可能同时包含 IPv6(fe80::...),
-         * 若不判断 type 直接把 u_addr.ip4 当 IPv4 会解析出异常 IP */
-        for (mdns_ip_addr_t *a = r->addr; a != NULL; a = a->next)
+        esp_err_t err = mdns_query_ptr(APP_MDNS_SERVICE_TYPE, APP_MDNS_SERVICE_PROTO,
+                                       timeout_ms, 4, &ptr_result);
+        if (err != ESP_OK)
         {
-            if (a->addr.type == ESP_IPADDR_TYPE_V4)
+            ESP_LOGW(TAG, "mDNS PTR query error (try %d/%d): %s", attempt + 1, MAX_TRY,
+                     esp_err_to_name(err));
+            continue;
+        }
+        if (ptr_result == NULL)
+        {
+            ESP_LOGW(TAG, "mDNS PTR no service found (try %d/%d)", attempt + 1, MAX_TRY);
+            continue;
+        }
+        int idx = 0;
+        for (mdns_result_t *r = ptr_result; r != NULL; r = r->next, idx++)
+        {
+            ESP_LOGI(TAG, "mDNS PTR result[%d]: instance='%s'", idx,
+                     r->instance_name ? r->instance_name : "?");
+            if (r->instance_name && strcmp(r->instance_name, APP_MDNS_SERVICE_NAME) == 0)
             {
-                esp_ip4_addr_t *ip4 = &a->addr.u_addr.ip4;
-                inet_ntop(AF_INET, ip4, ip_out, ip_len);
-                *port_out = r->port;
-                ESP_LOGI(TAG, "mDNS resolved service '%s' -> %s:%u",
-                         r->instance_name ? r->instance_name : "?", ip_out, *port_out);
-                rc = 0;
+                instance = r->instance_name;
+                ptr_ok = 1;
                 break;
             }
         }
-        if (rc == 0)
+        if (!ptr_ok)
         {
-            break;
+            ESP_LOGW(TAG, "mDNS PTR found services but not '%s'", APP_MDNS_SERVICE_NAME);
+            mdns_query_results_free(ptr_result);
+            ptr_result = NULL;
         }
     }
-    mdns_query_results_free(result);
-    return rc;
+    if (!ptr_ok)
+    {
+        ESP_LOGW(TAG, "mDNS PTR query failed after %d tries", MAX_TRY);
+        if (ptr_result) mdns_query_results_free(ptr_result);
+        return -1;
+    }
+
+    /* 第2步: SRV 查询, 获取 hostname 和端口 */
+    mdns_result_t *srv_result = NULL;
+    int srv_ok = 0;
+    for (int attempt = 0; attempt < MAX_TRY && !srv_ok; attempt++)
+    {
+        esp_err_t err = mdns_query_srv(instance, APP_MDNS_SERVICE_TYPE, APP_MDNS_SERVICE_PROTO,
+                                       timeout_ms, &srv_result);
+        if (err != ESP_OK || srv_result == NULL)
+        {
+            ESP_LOGW(TAG, "mDNS SRV query failed (try %d/%d): %s", attempt + 1, MAX_TRY,
+                     err != ESP_OK ? esp_err_to_name(err) : "no result");
+            if (srv_result) { mdns_query_results_free(srv_result); srv_result = NULL; }
+            continue;
+        }
+        if (srv_result->hostname == NULL || strlen(srv_result->hostname) == 0)
+        {
+            ESP_LOGW(TAG, "mDNS SRV result has no hostname (try %d/%d)", attempt + 1, MAX_TRY);
+            mdns_query_results_free(srv_result);
+            srv_result = NULL;
+            continue;
+        }
+        srv_ok = 1;
+    }
+    if (!srv_ok)
+    {
+        ESP_LOGW(TAG, "mDNS SRV query failed after %d tries", MAX_TRY);
+        if (srv_result) mdns_query_results_free(srv_result);
+        mdns_query_results_free(ptr_result);
+        return -1;
+    }
+    ESP_LOGI(TAG, "mDNS SRV resolved: hostname='%s' port=%u", srv_result->hostname, srv_result->port);
+
+    /* 第3步: A 查询, 获取 IPv4 地址 */
+    esp_ip4_addr_t ip4;
+    esp_err_t err = mdns_query_a(srv_result->hostname, timeout_ms, &ip4);
+    if (err != ESP_OK)
+    {
+        ESP_LOGW(TAG, "mDNS A query for '%s' failed: %s", srv_result->hostname, esp_err_to_name(err));
+        mdns_query_results_free(srv_result);
+        mdns_query_results_free(ptr_result);
+        return -1;
+    }
+
+    inet_ntop(AF_INET, &ip4, ip_out, ip_len);
+    *port_out = srv_result->port;
+    ESP_LOGI(TAG, "mDNS resolved (PTR->SRV->A): %s:%u", ip_out, *port_out);
+    mdns_query_results_free(srv_result);
+    mdns_query_results_free(ptr_result);
+    return 0;
+}
+
+/**
+ * @brief   校验 mDNS 解析出的 APP IP 是否与 ESP32 位于同一子网
+ *          用于过滤配网/切换WiFi后 mDNS 缓存中的旧记录(旧网段IP)
+ * @retval  1  同一子网(有效)
+ * @retval  0  不同子网(缓存过期/旧记录)
+ */
+static int app_ip_in_local_subnet(const char *ip_str)
+{
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_ip_info_t ip_info;
+    if (sta == NULL || esp_netif_get_ip_info(sta, &ip_info) != ESP_OK)
+    {
+        ESP_LOGW(TAG, "app_ip_in_local_subnet: cannot get local IP, skip filter");
+        return 1; /* 拿不到本地IP时不拦截, 交由连接结果判断 */
+    }
+    uint32_t app   = inet_addr(ip_str);
+    uint32_t local = ip_info.ip.addr;
+    uint32_t mask  = ip_info.netmask.addr;
+
+    /* 诊断日志: 打印本机IP/掩码/APP IP/网络号, 方便排查 stale 原因 */
+    ESP_LOGI(TAG, "subnet check: local=" IPSTR " mask=" IPSTR " app=%s",
+             IP2STR(&ip_info.ip), IP2STR(&ip_info.netmask), ip_str);
+    ESP_LOGI(TAG, "subnet check: local_net=0x%08lx app_net=0x%08lx",
+             (unsigned long)(local & mask), (unsigned long)(app & mask));
+
+    if (app == 0xFFFFFFFFUL)
+    {
+        ESP_LOGW(TAG, "subnet check: inet_addr parse failed for '%s'", ip_str);
+        return 0;
+    }
+    int same = ((app & mask) == (local & mask)) ? 1 : 0;
+    if (!same)
+    {
+        ESP_LOGW(TAG, "subnet check: MISMATCH -> app_net=0x%08lx local_net=0x%08lx",
+                 (unsigned long)(app & mask), (unsigned long)(local & mask));
+    }
+    return same;
 }
 
 /**
@@ -464,11 +571,20 @@ static void tcp_client_task(void * parm)
 
         /* 通过mDNS解析APP服务端地址(不依赖固定IP) */
         uint16_t server_port = 0;
-        if (resolve_app_server(ip_str, sizeof(ip_str), &server_port, 5000) != 0)
+        if (resolve_app_server(ip_str, sizeof(ip_str), &server_port, 3000) != 0)
         {
-            /* mDNS不可达时(如模拟器验收场景), 回退到NVS预置的APP服务器IP直连 */
+            /* mDNS不可达时(如模拟器验收场景), 回退到NVS预置的APP服务器IP直连;
+             * 但若NVS IP与当前子网不一致(旧网段), 则跳过fallback继续等mDNS */
             if (app_ip_load(ip_str, sizeof(ip_str)) == 0)
             {
+                if (!app_ip_in_local_subnet(ip_str))
+                {
+                    ESP_LOGW(TAG, "mDNS failed, NVS app_ip %s not in local subnet, skip fallback", ip_str);
+                    lcd_fill(0, 170, 320, 200, WHITE);
+                    lcd_show_string(0, 170, 320, 16, 16, "mDNS: wait APP...", RED);
+                    vTaskDelay(3000 / portTICK_PERIOD_MS);
+                    continue;
+                }
                 server_port = APP_SERVER_PORT;
                 ESP_LOGW(TAG, "mDNS failed, fallback to NVS app_ip %s:%u", ip_str, server_port);
             }
@@ -480,6 +596,16 @@ static void tcp_client_task(void * parm)
                 vTaskDelay(3000 / portTICK_PERIOD_MS);
                 continue;
             }
+        }
+        /* 过滤 mDNS 缓存中的旧记录: 解析出的APP IP必须与本地同一子网,
+         * 否则视为配网切换后的过期缓存, 强制刷新重查 */
+        if (!app_ip_in_local_subnet(ip_str))
+        {
+            ESP_LOGW(TAG, "mDNS resolved IP %s not in local subnet, stale cache, re-query", ip_str);
+            lcd_fill(0, 170, 320, 200, WHITE);
+            lcd_show_string(0, 170, 320, 16, 16, "mDNS: stale, re-query", RED);
+            vTaskDelay(3000 / portTICK_PERIOD_MS);
+            continue;
         }
         if (server_port == 0)
         {
@@ -671,7 +797,7 @@ void app_main(void)
     ESP_ERROR_CHECK((esp_err_t)ble_provision_init(ble_provision_connect_cb));
 
     /* 若NVS已有WiFi配置, 自动连接(免重新配网) */
-    /*if (wifi_config_load(s_nvs_ssid, sizeof(s_nvs_ssid), s_nvs_pass, sizeof(s_nvs_pass)))
+    if (wifi_config_load(s_nvs_ssid, sizeof(s_nvs_ssid), s_nvs_pass, sizeof(s_nvs_pass)))
     {
         ESP_LOGI(TAG, "Found saved wifi config, auto connecting: %s", s_nvs_ssid);
         strncpy((char *)wifi_config.sta.ssid, s_nvs_ssid, sizeof(wifi_config.sta.ssid) - 1);
@@ -681,7 +807,7 @@ void app_main(void)
         esp_wifi_connect();
         lcd_show_string(0, 90, 320, 16, 16, "Auto connect saved wifi", BLUE);
     }
-    else*/
+    else
     {
         ESP_LOGI(TAG, "No saved wifi config, waiting BLE provisioning...");
         lcd_show_string(0, 90, 320, 16, 16, "BLE Provisioning...", BLUE);

@@ -17,12 +17,17 @@ import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanFilter;
 import android.bluetooth.le.ScanResult;
 import android.bluetooth.le.ScanSettings;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
+import android.net.NetworkInfo;
 import android.net.Uri;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -89,6 +94,8 @@ public class BleServerActivity extends AppCompatActivity {
     private BluetoothLeScanner mScanner;
     private NsdManager mNsdManager;
     private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private BroadcastReceiver mNetworkReceiver;
+    private String mLastRegisteredIp = ""; /* 上次注册mDNS时的本机IP */
 
     /* ---- BLE 状态 ---- */
     private BluetoothGatt mGatt;
@@ -152,6 +159,8 @@ public class BleServerActivity extends AppCompatActivity {
 
         /* 自动填充当前 WiFi 名称 */
         fillCurrentSsid();
+        /* 监听 WiFi 变化: 手机IP变化后自动重新注册 mDNS(否则广播旧IP) */
+        registerNetworkReceiver();
 
         if (!checkPermissions()) {
             requestPermissions();
@@ -165,6 +174,13 @@ public class BleServerActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (mNetworkReceiver != null) {
+            try {
+                unregisterReceiver(mNetworkReceiver);
+            } catch (Exception ignored) {
+            }
+            mNetworkReceiver = null;
+        }
         stopBle();
         stopTcpServer();
         stopNsdService();
@@ -760,30 +776,101 @@ public class BleServerActivity extends AppCompatActivity {
 
     /* ================= mDNS 服务广播 ================= */
 
+    /**
+     * 监听 WiFi/网络变化: Android NsdManager 注册的 mDNS 服务广播的 IP 是注册那一刻的 IP,
+     * 手机切换 WiFi / IP 变化后不会自动更新, 必须 unregister 后重新 register。
+     */
+    private void registerNetworkReceiver() {
+        mNetworkReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                String action = intent.getAction();
+                if (action == null) {
+                    return;
+                }
+                boolean networkChanged = ConnectivityManager.CONNECTIVITY_ACTION.equals(action)
+                        || WifiManager.NETWORK_STATE_CHANGED_ACTION.equals(action)
+                        || WifiManager.SUPPLICANT_STATE_CHANGED_ACTION.equals(action)
+                        || WifiManager.WIFI_STATE_CHANGED_ACTION.equals(action);
+                if (!networkChanged) {
+                    return;
+                }
+                /* 延迟等 IP 稳定后再处理 */
+                mHandler.postDelayed(() -> {
+                    String ip = WifiUtil.getLocalIpAddress(BleServerActivity.this);
+                    if (ip == null || ip.isEmpty()) {
+                        return; /* WiFi 尚未就绪 */
+                    }
+                    if (!ip.equals(mLastRegisteredIp)) {
+                        appendLog("WiFi IP 变化: " + ip + ", 停止旧 mDNS 服务...");
+                        mLastRegisteredIp = ip;
+                        stopNsdService();
+                        /* 延迟 800ms 等 NsdManager 异步 unregister 完成再重新注册 */
+                        mHandler.postDelayed(() -> {
+                            appendLog("重新注册 mDNS 服务, ip=" + ip);
+                            startNsdService();
+                        }, 800);
+                    }
+                }, 1500);
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(ConnectivityManager.CONNECTIVITY_ACTION);
+        filter.addAction(WifiManager.NETWORK_STATE_CHANGED_ACTION);
+        filter.addAction(WifiManager.SUPPLICANT_STATE_CHANGED_ACTION);
+        filter.addAction(WifiManager.WIFI_STATE_CHANGED_ACTION);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(mNetworkReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(mNetworkReceiver, filter);
+            }
+        } catch (Exception e) {
+            appendLog("注册网络监听失败: " + e.getMessage());
+        }
+    }
+
     private void startNsdService() {
-        mNsdManager = (NsdManager) getSystemService(Context.NSD_SERVICE);
+        if (mNsdManager == null) {
+            mNsdManager = (NsdManager) getSystemService(Context.NSD_SERVICE);
+        }
         if (mNsdManager == null) {
             appendLog("设备不支持 NsdManager(mDNS)");
             return;
         }
+        /* 若上一个 listener 尚未清除(stop 未执行), 跳过避免重复注册 */
+        if (mNsdListener != null) {
+            appendLog("mDNS: 上次 listener 未清除, 跳过重复注册");
+            return;
+        }
+        String curIp = WifiUtil.getLocalIpAddress(this);
+        if (curIp != null && !curIp.isEmpty()) {
+            mLastRegisteredIp = curIp;
+        }
         mNsdListener = new NsdManager.RegistrationListener() {
             @Override
             public void onServiceRegistered(NsdServiceInfo NsdServiceInfo) {
+                mNsdRegistered = true;
                 appendLog("mDNS 服务注册成功: " + NsdServiceInfo.getServiceName()
-                        + "." + NsdServiceInfo.getServiceType());
+                        + "." + NsdServiceInfo.getServiceType()
+                        + "  ip=" + mLastRegisteredIp);
             }
 
             @Override
             public void onRegistrationFailed(NsdServiceInfo serviceInfo, int errorCode) {
+                mNsdRegistered = false;
+                mNsdListener = null;
                 appendLog("mDNS 注册失败, error=" + errorCode);
             }
 
             @Override
             public void onServiceUnregistered(NsdServiceInfo arg0) {
+                appendLog("mDNS 服务已注销, 准备重新注册");
             }
 
             @Override
             public void onUnregistrationFailed(NsdServiceInfo serviceInfo, int errorCode) {
+                appendLog("mDNS 注销失败, error=" + errorCode);
             }
         };
 
@@ -792,16 +879,24 @@ public class BleServerActivity extends AppCompatActivity {
         info.setServiceType(NSD_SERVICE_TYPE);
         info.setPort(SERVER_PORT);
         mNsdManager.registerService(info, NsdManager.PROTOCOL_DNS_SD, mNsdListener);
+        appendLog("mDNS 注册中... ip=" + mLastRegisteredIp + " port=" + SERVER_PORT);
     }
 
     private NsdManager.RegistrationListener mNsdListener;
+    private boolean mNsdRegistered = false; /* 当前 mNsdListener 是否已成功注册 */
 
     private void stopNsdService() {
-        if (mNsdManager != null && mNsdListener != null) {
+        if (mNsdManager != null && mNsdListener != null && mNsdRegistered) {
+            mNsdRegistered = false;
+            final NsdManager.RegistrationListener oldListener = mNsdListener;
+            mNsdListener = null; /* 先置空, 防止重入 */
             try {
-                mNsdManager.unregisterService(mNsdListener);
-            } catch (Exception ignored) {
+                mNsdManager.unregisterService(oldListener);
+            } catch (Exception e) {
+                appendLog("mDNS 注销异常: " + e.getMessage());
             }
+        } else {
+            mNsdListener = null;
         }
     }
 
