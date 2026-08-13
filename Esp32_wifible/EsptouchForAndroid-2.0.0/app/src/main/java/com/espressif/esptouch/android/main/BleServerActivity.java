@@ -20,6 +20,7 @@ import android.bluetooth.le.ScanSettings;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.os.Build;
@@ -35,12 +36,18 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -67,6 +74,11 @@ public class BleServerActivity extends AppCompatActivity {
     private static final String NSD_SERVICE_NAME = "ESP32-SERVER";
     private static final String NSD_SERVICE_TYPE = "_esp32server._tcp";
     private static final int SERVER_PORT = 15150;
+
+    /* OTA 升级: HTTP 固件服务器 */
+    private static final int OTA_PORT = 18888;
+    private static final String OTA_FW_FILE = "firmware.bin";
+    private static final int REQ_OPEN_DOCUMENT = 200;
 
     private static final int REQ_PERMISSION = 100;
     private static final long SCAN_TIMEOUT_MS = 15000;
@@ -96,6 +108,13 @@ public class BleServerActivity extends AppCompatActivity {
     private ServerSocket mServerSocket;
     private TcpServerThread mTcpThread;
 
+    /* ---- OTA 升级 ---- */
+    private Button mOtaBtn;
+    private TextView mOtaStateTv;
+    private FwServerThread mFwServer;
+    private volatile PrintWriter mClientWriter; /* 当前ESP32连接的发送通道 */
+    private boolean mOtaBusy;
+
     /* ---- UI ---- */
     private TextView mBtStateTv;
     private TextView mServerStateTv;
@@ -124,9 +143,12 @@ public class BleServerActivity extends AppCompatActivity {
         mPassEt = findViewById(R.id.passEt);
         mScanBtn = findViewById(R.id.scanBtn);
         mProvisionBtn = findViewById(R.id.provisionBtn);
+        mOtaBtn = findViewById(R.id.otaBtn);
+        mOtaStateTv = findViewById(R.id.otaStateTv);
 
         mScanBtn.setOnClickListener(v -> startBleScan());
         mProvisionBtn.setOnClickListener(v -> provisionViaBle());
+        mOtaBtn.setOnClickListener(v -> pickFirmware());
 
         /* 自动填充当前 WiFi 名称 */
         fillCurrentSsid();
@@ -146,6 +168,19 @@ public class BleServerActivity extends AppCompatActivity {
         stopBle();
         stopTcpServer();
         stopNsdService();
+        stopFwServer();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_OPEN_DOCUMENT && resultCode == RESULT_OK && data != null) {
+            final Uri uri = data.getData();
+            if (uri != null) {
+                /* 拷贝固件到内部存储, 后台线程执行 */
+                new Thread(() -> copyFirmwareToStorage(uri)).start();
+            }
+        }
     }
 
     /* ================= 权限 ================= */
@@ -488,6 +523,8 @@ public class BleServerActivity extends AppCompatActivity {
             try {
                 BufferedReader reader = new BufferedReader(new InputStreamReader(mClient.getInputStream()));
                 PrintWriter writer = new PrintWriter(mClient.getOutputStream(), true);
+                /* 记录当前ESP32连接的发送通道(OTA命令下发用) */
+                mClientWriter = writer;
                 String line;
                 while ((line = reader.readLine()) != null) {
                     final String data = line;
@@ -495,18 +532,229 @@ public class BleServerActivity extends AppCompatActivity {
                         mDataCount++;
                         appendLog("[" + mClient.getInetAddress().getHostAddress() + "] 收到数据: " + data
                                 + "   (累计 " + mDataCount + " 条)");
+                        /* 解析 ESP32 回传的 OTA 升级状态 */
+                        handleOtaStatus(data);
                     });
                     /* 回发确认, 展示双向交互 */
                     writer.println("APP-ACK: 收到第 " + mDataCount + " 条数据");
                 }
             } catch (IOException ignored) {
             } finally {
+                /* 连接断开, 清除发送通道 */
+                mClientWriter = null;
                 try {
                     mClient.close();
                 } catch (IOException ignored) {
                 }
                 runOnUiThread(() -> appendLog("ESP32 连接已断开"));
             }
+        }
+    }
+
+    /* ================= OTA 固件升级 ================= */
+
+    private void pickFirmware() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/octet-stream");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/octet-stream", "*/*"});
+        try {
+            startActivityForResult(intent, REQ_OPEN_DOCUMENT);
+        } catch (Exception e) {
+            Toast.makeText(this, "无法打开文件选择器: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void copyFirmwareToStorage(Uri uri) {
+        try {
+            InputStream in = getContentResolver().openInputStream(uri);
+            if (in == null) {
+                appendLog("无法读取所选固件文件");
+                return;
+            }
+            File out = new File(getFilesDir(), OTA_FW_FILE);
+            try (InputStream is = in; FileOutputStream fos = new FileOutputStream(out)) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = is.read(buf)) != -1) {
+                    fos.write(buf, 0, n);
+                }
+            }
+            appendLog("固件已保存: " + out.getAbsolutePath() + " (" + out.length() + " bytes)");
+            /* startOta 内含 Toast/UI 操作, 必须回主线程执行 */
+            runOnUiThread(() -> startOta());
+        } catch (IOException e) {
+            appendLog("保存固件失败: " + e.getMessage());
+        }
+    }
+
+    private void startOta() {
+        if (mOtaBusy) {
+            Toast.makeText(this, "OTA 正在进行中", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        File fw = new File(getFilesDir(), OTA_FW_FILE);
+        if (!fw.exists() || fw.length() == 0) {
+            Toast.makeText(this, "固件文件不存在", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String ip = WifiUtil.getLocalIpAddress(this);
+        if (ip == null) {
+            appendLog("获取本机 WiFi IP 失败, 无法启动 OTA");
+            Toast.makeText(this, "请先连接 WiFi", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (mClientWriter == null) {
+            appendLog("ESP32 尚未通过 TCP 连接, 无法下发 OTA 命令");
+            Toast.makeText(this, "ESP32 尚未连接, 请等待 TCP 连接成功", Toast.LENGTH_LONG).show();
+            return;
+        }
+        /* 启动 HTTP 固件服务器 */
+        if (mFwServer == null || !mFwServer.isAlive()) {
+            mFwServer = new FwServerThread();
+            mFwServer.start();
+        }
+        final String url = "http://" + ip + ":" + OTA_PORT + "/" + OTA_FW_FILE;
+        mOtaStateTv.setText("OTA: 固件服务器 " + url);
+        appendLog("OTA 固件服务器: " + url);
+
+        mOtaBusy = true;
+        mOtaBtn.setEnabled(false);
+        /* socket 写入必须在后台线程执行, 避免 NetworkOnMainThreadException */
+        new Thread(() -> {
+            PrintWriter w = mClientWriter;
+            if (w == null) {
+                appendLog("ESP32 连接已断开, 无法发送 OTA 命令");
+                return;
+            }
+            try {
+                w.println("OTA:" + url);
+                appendLog("已向 ESP32 发送 OTA 命令: " + url);
+            } catch (Exception e) {
+                appendLog("OTA 命令发送失败: " + e.getMessage());
+            }
+        }, "ota-cmd-sender").start();
+    }
+
+    /* 处理 ESP32 回传的 OTA 状态: OTA_START / OTA_PROGRESS:x% / OTA_SUCCESS / OTA_FAIL */
+    private void handleOtaStatus(String data) {
+        if (!data.startsWith("OTA_")) {
+            return;
+        }
+        mOtaStateTv.setText("OTA: " + data);
+        if (data.startsWith("OTA_START")) {
+            appendLog("OTA: ESP32 开始下载固件...");
+        } else if (data.startsWith("OTA_PROGRESS")) {
+            appendLog("OTA: " + data);
+        } else if (data.startsWith("OTA_SUCCESS")) {
+            mOtaBtn.setEnabled(true);
+            mOtaBusy = false;
+            Toast.makeText(this, "OTA 升级成功, 设备正在重启", Toast.LENGTH_LONG).show();
+        } else if (data.startsWith("OTA_FAIL")) {
+            mOtaBtn.setEnabled(true);
+            mOtaBusy = false;
+            Toast.makeText(this, "OTA 升级失败: " + data, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /* HTTP 固件服务器: 提供 /firmware.bin 供 ESP32 通过 HTTPS OTA 下载 */
+    private class FwServerThread extends Thread {
+        private ServerSocket mSrv;
+
+        @Override
+        public void run() {
+            try {
+                mSrv = new ServerSocket(OTA_PORT);
+                appendLog("OTA HTTP 固件服务器已启动, 端口=" + OTA_PORT);
+                while (!isInterrupted()) {
+                    try {
+                        Socket s = mSrv.accept();
+                        handleClient(s);
+                    } catch (IOException e) {
+                        if (isInterrupted()) {
+                            break;
+                        }
+                        appendLog("OTA HTTP 请求处理异常: " + e.getMessage());
+                    }
+                }
+            } catch (IOException e) {
+                if (!isInterrupted()) {
+                    appendLog("OTA HTTP 固件服务器启动失败: " + e.getMessage());
+                }
+            }
+        }
+
+        private void handleClient(Socket s) {
+            try {
+                BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream()));
+                String line = r.readLine();
+                if (line == null) {
+                    return;
+                }
+                if (line.startsWith("GET ")) {
+                    String path = line.substring(4).trim();
+                    int q = path.indexOf(' ');
+                    if (q >= 0) {
+                        path = path.substring(0, q);
+                    }
+                    if ("/firmware.bin".equals(path)) {
+                        serveFile(s);
+                    } else {
+                        serveText(s, 404, "Not Found");
+                    }
+                }
+            } catch (IOException ignored) {
+            } finally {
+                try {
+                    s.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+
+        private void serveFile(Socket s) throws IOException {
+            File f = new File(getFilesDir(), OTA_FW_FILE);
+            OutputStream os = s.getOutputStream();
+            if (!f.exists()) {
+                serveText(s, 404, "firmware not found");
+                return;
+            }
+            long len = f.length();
+            String head = "HTTP/1.1 200 OK\r\n"
+                    + "Content-Type: application/octet-stream\r\n"
+                    + "Content-Length: " + len + "\r\n"
+                    + "Connection: close\r\n\r\n";
+            os.write(head.getBytes("UTF-8"));
+            try (FileInputStream fis = new FileInputStream(f)) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = fis.read(buf)) != -1) {
+                    os.write(buf, 0, n);
+                }
+            }
+            os.flush();
+            appendLog("OTA: 已向 ESP32 发送固件 " + len + " bytes");
+        }
+
+        private void serveText(Socket s, int code, String msg) throws IOException {
+            String resp = "HTTP/1.1 " + code + " " + msg + "\r\n"
+                    + "Content-Length: " + msg.length() + "\r\n"
+                    + "Connection: close\r\n\r\n"
+                    + msg;
+            s.getOutputStream().write(resp.getBytes("UTF-8"));
+        }
+    }
+
+    private void stopFwServer() {
+        if (mFwServer != null) {
+            mFwServer.interrupt();
+            try {
+                if (mFwServer.mSrv != null) {
+                    mFwServer.mSrv.close();
+                }
+            } catch (IOException ignored) {
+            }
+            mFwServer = null;
         }
     }
 

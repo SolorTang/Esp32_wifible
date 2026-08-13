@@ -1,7 +1,8 @@
 apply plugin: 'com.android.application'
 
 android {
-    compileSdkVersion 30
+    namespace 'com.espressif.esptouch.android'
+    compileSdk 36
 
     defaultConfig {
         applicationId "com.espressif.esptouch.android"

@@ -26,6 +26,8 @@
 #include "led.h"
 #include "lcd.h"
 #include "ble_provision.h"
+#include "esp_https_ota.h"
+#include "esp_crt_bundle.h"
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
 #include <errno.h>
@@ -42,6 +44,7 @@ static const char *TAG = "ble_prov_app";
 static void provision_task(void * parm);
 static void tcp_client_task(void * parm);
 static void wifi_monitor_task(void * parm);
+static void ota_task(void * parm);
 static char lcd_buff[100] = {0};
 static wifi_config_t wifi_config;
 
@@ -54,6 +57,10 @@ static wifi_config_t wifi_config;
 
 static volatile bool s_wifi_need_reconnect = false;
 static volatile bool s_manual_disconnect = false;
+
+/* OTA 升级: 当前 TCP 连接 socket, 收到 OTA 命令后所有权由 tcp_client_task 移交给 ota_task */
+static int s_tcp_sock = -1;
+static SemaphoreHandle_t s_tcp_sock_mutex = NULL;
 
 /* BLE写入的WiFi配置(NimBLE写回调上下文填充, provision_task消费) */
 static char s_ble_ssid[33] = {0};
@@ -311,6 +318,132 @@ static int connect_with_timeout(int sock, struct sockaddr_in *addr, uint32_t tim
 }
 
 /**
+ * @brief   向APP发送OTA状态(使用移交的socket)
+ */
+static void ota_send_status(int sock, const char *msg)
+{
+    if (sock >= 0)
+    {
+        char buf[128];
+        int n = snprintf(buf, sizeof(buf), "%s\r\n", msg);
+        send(sock, buf, n, 0);
+    }
+}
+
+/**
+ * @brief   HTTPS OTA升级任务
+ *          URL 支持 http://(局域网调试) 与 https://(公网, CA证书链校验)
+ *          从 tcp_client_task 移交的 socket 回传进度:
+ *              OTA_START / OTA_PROGRESS:x% / OTA_SUCCESS | OTA_FAIL:<原因>
+ *          升级成功或失败后均重启设备(失败则回退到当前分区)
+ * @param  parm  固件URL字符串(需strdup分配, 任务内释放)
+ */
+static void ota_task(void *parm)
+{
+    char *url = (char *)parm;
+    ESP_LOGI(TAG, "OTA task started, url=%s", url);
+    lcd_fill(0, 210, 320, 240, WHITE);
+    lcd_show_string(0, 210, 320, 16, 16, "OTA downloading...", RED);
+
+    /* 接管 tcp_client_task 移交的 socket */
+    int sock = -1;
+    xSemaphoreTake(s_tcp_sock_mutex, portMAX_DELAY);
+    sock = s_tcp_sock;
+    s_tcp_sock = -1;
+    xSemaphoreGive(s_tcp_sock_mutex);
+
+    esp_http_client_config_t http_cfg = {
+        .url = url,
+        .timeout_ms = 15000,
+        .keep_alive_enable = true,
+        .buffer_size = 4096,
+    };
+    /* https:// URL 使用系统内置 CA 证书链验证服务器身份 */
+    if (strncmp(url, "https://", 8) == 0)
+    {
+        http_cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    }
+
+    esp_https_ota_config_t ota_cfg = {
+        .http_config = &http_cfg,
+    };
+
+    esp_https_ota_handle_t ota_handle = NULL;
+    esp_err_t err = esp_https_ota_begin(&ota_cfg, &ota_handle);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "OTA begin failed: %s", esp_err_to_name(err));
+        lcd_show_string(0, 210, 320, 16, 16, "OTA begin failed", RED);
+        ota_send_status(sock, "OTA_FAIL:begin failed");
+        goto out;
+    }
+    ESP_LOGI(TAG, "OTA begin ok, image size=%d", (int)esp_https_ota_get_image_size(ota_handle));
+    ota_send_status(sock, "OTA_START");
+
+    int total = (int)esp_https_ota_get_image_size(ota_handle);
+    int last_pct = 0;
+    while (1)
+    {
+        err = esp_https_ota_perform(ota_handle);
+        if (err != ESP_ERR_HTTPS_OTA_IN_PROGRESS)
+        {
+            break;
+        }
+        /* 每 5% 回传一次进度 */
+        int read_len = (int)esp_https_ota_get_image_len_read(ota_handle);
+        if (total > 0)
+        {
+            int pct = (read_len * 100) / total;
+            if (pct >= last_pct + 5)
+            {
+                last_pct = pct;
+                char pbuf[48];
+                snprintf(pbuf, sizeof(pbuf), "OTA_PROGRESS:%d%%", pct);
+                ota_send_status(sock, pbuf);
+                ESP_LOGI(TAG, "OTA progress: %d%%", pct);
+                lcd_fill(0, 210, 320, 240, WHITE);
+                sprintf(lcd_buff, "OTA:%d%%", pct);
+                lcd_show_string(0, 210, 320, 16, 16, lcd_buff, RED);
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+
+    if (err != ESP_OK || !esp_https_ota_is_complete_data_received(ota_handle))
+    {
+        ESP_LOGE(TAG, "OTA download failed: %s", esp_err_to_name(err));
+        lcd_show_string(0, 210, 320, 16, 16, "OTA download failed", RED);
+        ota_send_status(sock, "OTA_FAIL:download failed");
+        esp_https_ota_abort(ota_handle);
+        goto out;
+    }
+
+    err = esp_https_ota_finish(ota_handle);
+    if (err == ESP_OK)
+    {
+        ESP_LOGI(TAG, "OTA success, rebooting...");
+        lcd_show_string(0, 210, 320, 16, 16, "OTA success, reboot", RED);
+        ota_send_status(sock, "OTA_SUCCESS");
+        /* 留出时间让APP收到成功通知 */
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        esp_restart();
+    }
+    else
+    {
+        ESP_LOGE(TAG, "OTA finish failed: %s", esp_err_to_name(err));
+        ota_send_status(sock, "OTA_FAIL:finish failed");
+    }
+
+out:
+    if (sock >= 0)
+    {
+        close(sock);
+    }
+    free(url);
+    vTaskDelete(NULL);
+}
+
+/**
  * @brief   TCP客户端任务: mDNS解析APP服务端 -> 连接 -> 实时交互数据
  */
 static void tcp_client_task(void * parm)
@@ -385,6 +518,11 @@ static void tcp_client_task(void * parm)
         sprintf(lcd_buff, "Connected:%s:%u", ip_str, server_port);
         lcd_show_string(0, 190, 320, 16, 16, lcd_buff, BLUE);
 
+        /* 连接成功, 同步到全局供OTA任务移交使用 */
+        xSemaphoreTake(s_tcp_sock_mutex, portMAX_DELAY);
+        s_tcp_sock = sock;
+        xSemaphoreGive(s_tcp_sock_mutex);
+
         /* 设置接收超时, 用于非阻塞地检查APP端是否有数据 */
         struct timeval timeout = { .tv_sec = 0, .tv_usec = 100000 };
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
@@ -397,6 +535,9 @@ static void tcp_client_task(void * parm)
             if (esp_wifi_sta_get_ap_info(&ap_info) != ESP_OK)
             {
                 ESP_LOGW(TAG, "WiFi disconnected, reconnect");
+                xSemaphoreTake(s_tcp_sock_mutex, portMAX_DELAY);
+                if (s_tcp_sock == sock) s_tcp_sock = -1;
+                xSemaphoreGive(s_tcp_sock_mutex);
                 close(sock);
                 sock = -1;
                 break;
@@ -408,6 +549,9 @@ static void tcp_client_task(void * parm)
             if (send(sock, send_buf, len, 0) <= 0)
             {
                 ESP_LOGW(TAG, "send data failed, reconnect");
+                xSemaphoreTake(s_tcp_sock_mutex, portMAX_DELAY);
+                if (s_tcp_sock == sock) s_tcp_sock = -1;
+                xSemaphoreGive(s_tcp_sock_mutex);
                 close(sock);
                 sock = -1;
                 break;
@@ -422,10 +566,44 @@ static void tcp_client_task(void * parm)
                 ESP_LOGI(TAG, "Recv from APP: %s", recv_buf);
                 lcd_fill(0, 210, 320, 240, WHITE);
                 lcd_show_string(0, 210, 320, 16, 16, recv_buf, BLUE);
+
+                /* OTA 升级命令: "OTA:<firmware_url>", 启动HTTPS OTA */
+                if (strncmp(recv_buf, "OTA:", 4) == 0)
+                {
+                    char *p = recv_buf + 4;
+                    char *end = p + strlen(p);
+                    while (end > p && (end[-1] == '\r' || end[-1] == '\n' || end[-1] == ' '))
+                    {
+                        *--end = '\0';
+                    }
+                    if (strlen(p) > 0)
+                    {
+                        ESP_LOGI(TAG, "OTA command received, url=%s", p);
+                        lcd_fill(0, 210, 320, 240, WHITE);
+                        lcd_show_string(0, 210, 320, 16, 16, "OTA cmd received", RED);
+                        char *url = strdup(p);
+                        if (url != NULL)
+                        {
+                            /* 将socket所有权移交OTA任务, 挂起本任务等待设备重启 */
+                            xSemaphoreTake(s_tcp_sock_mutex, portMAX_DELAY);
+                            s_tcp_sock = sock;
+                            xSemaphoreGive(s_tcp_sock_mutex);
+                            xTaskCreate(ota_task, "ota_task", 8192, url, 2, NULL);
+                            vTaskSuspend(NULL);
+                        }
+                    }
+                    else
+                    {
+                        ESP_LOGW(TAG, "OTA command with empty url");
+                    }
+                }
             }
             else if (n == 0)
             {
                 ESP_LOGW(TAG, "APP server closed connection, reconnect");
+                xSemaphoreTake(s_tcp_sock_mutex, portMAX_DELAY);
+                if (s_tcp_sock == sock) s_tcp_sock = -1;
+                xSemaphoreGive(s_tcp_sock_mutex);
                 close(sock);
                 sock = -1;
                 break;
@@ -481,6 +659,10 @@ void app_main(void)
     lcd_show_string(0, 0, 320, 32, 32, "ESP32-S3", RED);
     lcd_show_string(0, 40, 320, 24, 24, "BLE Prov + mDNS", RED);
     lcd_show_string(0, 70, 320, 16, 16, "ATOM@ALIENTEK", RED);
+
+    /* OTA升级用互斥锁(TCP socket所有权移交) */
+    s_tcp_sock_mutex = xSemaphoreCreateMutex();
+    assert(s_tcp_sock_mutex != NULL);
 
     /* 初始化WiFi STA */
     wifi_sta_init();
