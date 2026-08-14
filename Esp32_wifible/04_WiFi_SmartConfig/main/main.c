@@ -782,7 +782,7 @@ void app_main(void)
     xl9555_init(i2c0_master);
     lcd_init();
 
-    lcd_show_string(0, 0, 320, 32, 32, "ESP32-S3", RED);
+    lcd_show_string(0, 0, 320, 32, 32, "ESP32-S3-V01.01.01", RED);
     lcd_show_string(0, 40, 320, 24, 24, "BLE Prov + mDNS", RED);
     lcd_show_string(0, 70, 320, 16, 16, "ATOM@ALIENTEK", RED);
 
@@ -797,7 +797,7 @@ void app_main(void)
     ESP_ERROR_CHECK((esp_err_t)ble_provision_init(ble_provision_connect_cb));
 
     /* 若NVS已有WiFi配置, 自动连接(免重新配网) */
-    if (wifi_config_load(s_nvs_ssid, sizeof(s_nvs_ssid), s_nvs_pass, sizeof(s_nvs_pass)))
+    /*if (wifi_config_load(s_nvs_ssid, sizeof(s_nvs_ssid), s_nvs_pass, sizeof(s_nvs_pass)))
     {
         ESP_LOGI(TAG, "Found saved wifi config, auto connecting: %s", s_nvs_ssid);
         strncpy((char *)wifi_config.sta.ssid, s_nvs_ssid, sizeof(wifi_config.sta.ssid) - 1);
@@ -807,7 +807,7 @@ void app_main(void)
         esp_wifi_connect();
         lcd_show_string(0, 90, 320, 16, 16, "Auto connect saved wifi", BLUE);
     }
-    else
+    else*/
     {
         ESP_LOGI(TAG, "No saved wifi config, waiting BLE provisioning...");
         lcd_show_string(0, 90, 320, 16, 16, "BLE Provisioning...", BLUE);
