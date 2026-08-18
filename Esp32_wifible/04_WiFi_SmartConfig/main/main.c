@@ -120,6 +120,23 @@ static int app_ip_load(char *ip, size_t ip_len)
     return rc;
 }
 
+/* 将APP服务器IP保存到NVS(连接成功后保存动态解析的IP, 供断线重连兜底) */
+static void app_ip_save(const char *ip)
+{
+    nvs_handle_t h;
+    if (nvs_open("wifi_cfg", NVS_READWRITE, &h) == ESP_OK)
+    {
+        nvs_set_str(h, "app_ip", ip);
+        nvs_commit(h);
+        nvs_close(h);
+        ESP_LOGI(TAG, "app_ip saved to NVS: %s", ip);
+    }
+    else
+    {
+        ESP_LOGW(TAG, "app_ip_save: cannot open wifi_cfg NVS");
+    }
+}
+
 /**
  * @brief   WiFi事件处理
  */
@@ -239,14 +256,14 @@ static void provision_task(void * parm)
  */
 static int resolve_app_server(char *ip_out, size_t ip_len, uint16_t *port_out, uint32_t timeout_ms)
 {
-    /* 手动分步查询: PTR -> SRV -> A
-     * 原因1: esp-mdns 的 mdns_query_ptr 依赖响应包 additional 段自动关联 SRV/A 记录,
-     *        但 Android NSD 的响应中该关联偶发失败(host/port/addr 解析不出);
-     * 原因2: mDNS 使用 224.0.0.251 多播, WiFi 下多播易丢包, 查询偶发无响应.
-     * 因此独立分步查询并对 PTR/SRV 重试, Android 对每个查询都会正常应答 */
-    const int MAX_TRY = 3;
+    /* 解析策略(增强版):
+     * 1. PTR 查询成功后, 优先利用响应包 additional 段附带的 SRV/A 记录直接取 port/addr
+     *    (Android NSD 在公告响应时通常附带完整记录, 避免后续独立 SRV 查询的不可靠)
+     * 2. 若 PTR 未附带完整记录, 再按 SRV -> A 分步查询兜底
+     * 3. 独立查询使用单播+重试, Android 对每个查询都会正常应答 */
+    const int MAX_TRY = 5;
 
-    /* 第1步: PTR 查询获取实例名 */
+    /* 第1步: PTR 查询获取实例名(附带 SRV/A additional 记录) */
     mdns_result_t *ptr_result = NULL;
     const char *instance = NULL;
     int ptr_ok = 0;
@@ -268,12 +285,39 @@ static int resolve_app_server(char *ip_out, size_t ip_len, uint16_t *port_out, u
         int idx = 0;
         for (mdns_result_t *r = ptr_result; r != NULL; r = r->next, idx++)
         {
-            ESP_LOGI(TAG, "mDNS PTR result[%d]: instance='%s'", idx,
-                     r->instance_name ? r->instance_name : "?");
+            ESP_LOGI(TAG, "mDNS PTR result[%d]: instance='%s' port=%u", idx,
+                     r->instance_name ? r->instance_name : "?",
+                     r->port);
             if (r->instance_name && strcmp(r->instance_name, APP_MDNS_SERVICE_NAME) == 0)
             {
                 instance = r->instance_name;
                 ptr_ok = 1;
+
+                /* 优先: 直接使用 PTR 响应 additional 段附带的端口与IPv4地址
+                 * (Android NSD 公告响应通常附带 SRV/A 记录, esp-mdns 会解析到
+                 *  result->port 与 result->addr 链表) */
+                if (r->port != 0 && r->addr != NULL)
+                {
+                    for (mdns_ip_addr_t *a = r->addr; a != NULL; a = a->next)
+                    {
+                        if (a->addr.type == ESP_IPADDR_TYPE_V4)
+                        {
+                            inet_ntop(AF_INET, &a->addr.u_addr.ip4, ip_out, ip_len);
+                            *port_out = r->port;
+                            ESP_LOGI(TAG, "mDNS resolved via PTR additional: %s:%u",
+                                     ip_out, *port_out);
+                            mdns_query_results_free(ptr_result);
+                            return 0;
+                        }
+                    }
+                    ESP_LOGW(TAG, "mDNS PTR additional has no IPv4 address, "
+                             "fallback to step query");
+                }
+                else
+                {
+                    ESP_LOGW(TAG, "mDNS PTR result has no additional SRV/A (port=%u), "
+                             "fallback to step query", r->port);
+                }
                 break;
             }
         }
@@ -291,7 +335,7 @@ static int resolve_app_server(char *ip_out, size_t ip_len, uint16_t *port_out, u
         return -1;
     }
 
-    /* 第2步: SRV 查询, 获取 hostname 和端口 */
+    /* 第2步(兜底): SRV 查询, 获取 hostname 和端口 */
     mdns_result_t *srv_result = NULL;
     int srv_ok = 0;
     for (int attempt = 0; attempt < MAX_TRY && !srv_ok; attempt++)
@@ -323,7 +367,7 @@ static int resolve_app_server(char *ip_out, size_t ip_len, uint16_t *port_out, u
     }
     ESP_LOGI(TAG, "mDNS SRV resolved: hostname='%s' port=%u", srv_result->hostname, srv_result->port);
 
-    /* 第3步: A 查询, 获取 IPv4 地址 */
+    /* 第3步(兜底): A 查询, 获取 IPv4 地址 */
     esp_ip4_addr_t ip4;
     esp_err_t err = mdns_query_a(srv_result->hostname, timeout_ms, &ip4);
     if (err != ESP_OK)
@@ -571,7 +615,7 @@ static void tcp_client_task(void * parm)
 
         /* 通过mDNS解析APP服务端地址(不依赖固定IP) */
         uint16_t server_port = 0;
-        if (resolve_app_server(ip_str, sizeof(ip_str), &server_port, 3000) != 0)
+        if (resolve_app_server(ip_str, sizeof(ip_str), &server_port, 5000) != 0)
         {
             /* mDNS不可达时(如模拟器验收场景), 回退到NVS预置的APP服务器IP直连;
              * 但若NVS IP与当前子网不一致(旧网段), 则跳过fallback继续等mDNS */
@@ -643,6 +687,9 @@ static void tcp_client_task(void * parm)
         lcd_fill(0, 190, 320, 220, WHITE);
         sprintf(lcd_buff, "Connected:%s:%u", ip_str, server_port);
         lcd_show_string(0, 190, 320, 16, 16, lcd_buff, BLUE);
+
+        /* 连接成功, 保存动态解析的APP IP, 断线重连时可跳过mDNS直连兜底 */
+        app_ip_save(ip_str);
 
         /* 连接成功, 同步到全局供OTA任务移交使用 */
         xSemaphoreTake(s_tcp_sock_mutex, portMAX_DELAY);
@@ -797,7 +844,7 @@ void app_main(void)
     ESP_ERROR_CHECK((esp_err_t)ble_provision_init(ble_provision_connect_cb));
 
     /* 若NVS已有WiFi配置, 自动连接(免重新配网) */
-    /*if (wifi_config_load(s_nvs_ssid, sizeof(s_nvs_ssid), s_nvs_pass, sizeof(s_nvs_pass)))
+    if (wifi_config_load(s_nvs_ssid, sizeof(s_nvs_ssid), s_nvs_pass, sizeof(s_nvs_pass)))
     {
         ESP_LOGI(TAG, "Found saved wifi config, auto connecting: %s", s_nvs_ssid);
         strncpy((char *)wifi_config.sta.ssid, s_nvs_ssid, sizeof(wifi_config.sta.ssid) - 1);
@@ -807,7 +854,7 @@ void app_main(void)
         esp_wifi_connect();
         lcd_show_string(0, 90, 320, 16, 16, "Auto connect saved wifi", BLUE);
     }
-    else*/
+    else
     {
         ESP_LOGI(TAG, "No saved wifi config, waiting BLE provisioning...");
         lcd_show_string(0, 90, 320, 16, 16, "BLE Provisioning...", BLUE);
